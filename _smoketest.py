@@ -3042,12 +3042,13 @@ def test_edgar_gapfill_emits_no_duplicate_bars():
         app.fetcher.fetch_finviz_earnings = lambda sym: []   # skip Pass 4
         app._xbrl_get_or_fetch = lambda cik_padded, ua: {"stub": True}
         mod.HistoricalLookup.filing_period = staticmethod(
-            lambda facts, accn: ("2026-01-01", "2026-04-04"))
+            lambda facts, accn, *_: ("2026-01-01", "2026-04-04"))
         mod.HistoricalLookup._find_fact_by_period = staticmethod(
             lambda *a, **k: 1.0)
         # A distinctive value so we can prove WHERE it landed.
         mod.HistoricalLookup.extract_yoy = staticmethod(
-            lambda facts, accn: {"eps_yoy": 71.428571, "rev_yoy": 17.579905})
+            lambda facts, accn, *_: {"eps_yoy": 71.428571,
+                                     "rev_yoy": 17.579905})
 
         df, counts = app._load_chart_data_with_gap_fill(
             "DRIFT", db, cik="1487952", finviz_meta=None)
@@ -3098,6 +3099,269 @@ def test_edgar_gapfill_emits_no_duplicate_bars():
 
 
 # ----- main ------------------------------------------------------------
+
+
+# ===== v2.6.0 audit ====================================================
+# One or more tests per finding. None of these touch the user's live
+# settings / wire cache: anything that writes is pointed at a temp folder
+# by _temp_state().
+import contextlib
+
+
+@contextlib.contextmanager
+def _temp_state(settings=None, wires=None):
+    """Point every file the app writes at a throwaway folder."""
+    import json
+    import shutil
+    import scan_sec as mod
+    td = Path(tempfile.mkdtemp(prefix="tns_test_"))
+    names = {"SETTINGS_FILE": "scanner_settings.json",
+             "WIRE_CACHE_PATH": "wires_cache.json",
+             "SEC_CACHE_PATH": "sec_tickers.json"}
+    saved = {k: getattr(mod, k) for k in names}
+    try:
+        for k, v in names.items():
+            setattr(mod, k, td / v)
+        if settings is not None:
+            mod.SETTINGS_FILE.write_text(json.dumps(settings), encoding="utf-8")
+        if wires is not None:
+            mod.WIRE_CACHE_PATH.write_text(
+                json.dumps({"items": wires}), encoding="utf-8")
+        yield td
+    finally:
+        for k, v in saved.items():
+            setattr(mod, k, v)
+        shutil.rmtree(td, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _offline_app(settings=None, wires=None):
+    """A real ScannerApp with no network, no window scanning, temp files."""
+    import scan_sec as mod
+
+    class _IdleWatch:
+        def __init__(self, initial_mode="TS"):
+            self.mode, self.latest = initial_mode, (None, None)
+
+        def get_latest(self):
+            return self.latest
+
+        def set_mode(self, mode):
+            self.mode = mode
+
+        def is_stalled(self):
+            return False
+
+        def stop(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+    saved = (mod.RSSWorker.start, mod.CIKResolver.refresh_sec_list,
+             mod.WatchThread, mod.ScannerApp._async_load_parquet)
+    with _temp_state(settings, wires):
+        mod.RSSWorker.start = lambda self: None
+        mod.CIKResolver.refresh_sec_list = lambda self: None
+        mod.WatchThread = _IdleWatch
+        mod.ScannerApp._async_load_parquet = lambda self: None
+        app = None
+        try:
+            app = _make_app()
+            app._earnings_db_full_cache = None
+            yield app
+        finally:
+            if app is not None:
+                _teardown(app)
+            (mod.RSSWorker.start, mod.CIKResolver.refresh_sec_list,
+             mod.WatchThread, mod.ScannerApp._async_load_parquet) = saved
+
+
+class _FakeResp:
+    def __init__(self, status=200, body=b""):
+        import json
+        self.status_code = status
+        self.headers = {}
+        self._b = body if isinstance(body, bytes) else json.dumps(body).encode()
+
+    def iter_content(self, chunk_size=65536):
+        yield self._b
+
+    def close(self):
+        pass
+
+
+def _offline_fetcher(get):
+    """A DataFetcher whose session is ``get(url) -> _FakeResp``; no threads."""
+    import scan_sec as mod
+    saved = (mod.RSSWorker.start, mod.CIKResolver.refresh_sec_list)
+    mod.RSSWorker.start = lambda self: None
+    mod.CIKResolver.refresh_sec_list = lambda self: None
+    try:
+        f = mod.DataFetcher()
+    finally:
+        mod.RSSWorker.start, mod.CIKResolver.refresh_sec_list = saved
+    f.finviz_min_interval = 0.0
+
+    class _S:
+        calls = []
+
+        def get(self, url, **k):
+            self.calls.append(url)
+            return get(url)
+
+        def close(self):
+            pass
+    f.session = _S()
+    f.session.calls = []
+    return f
+
+
+def _xbrl(rows):
+    """companyfacts from (tag, start, end, val, accn, form) tuples."""
+    facts = {}
+    for tag, s, e, v, accn, form in rows:
+        unit = "USD/shares" if "PerShare" in tag else "USD"
+        facts.setdefault(tag, {"units": {unit: []}})["units"][unit].append(
+            {"start": s, "end": e, "val": v, "accn": accn, "form": form,
+             "filed": "2026-11-01"})
+    return {"facts": {"us-gaap": facts}}
+
+
+def test_edgar_yoy_uses_the_quarter_only():
+    """#1: a 10-Q's year-to-date span and a 10-K's full year share the
+    quarter's end date; their growth must never be shown as the quarter's."""
+    _hr("EDGAR YoY is the quarter's, never YTD or full-year")
+    import scan_sec as mod
+    from datetime import date
+    H = mod.HistoricalLookup
+    eps, rev = "EarningsPerShareDiluted", "Revenues"
+    facts = _xbrl([
+        # quarter: EPS 0.50 -> 0.60 (+20%), revenue 100M -> 110M (+10%)
+        (eps, "2025-07-01", "2025-09-30", 0.50, "p", "10-Q"),
+        (eps, "2026-07-01", "2026-09-30", 0.60, "q3", "10-Q"),
+        (rev, "2025-07-01", "2025-09-30", 100e6, "p", "10-Q"),
+        (rev, "2026-07-01", "2026-09-30", 110e6, "q3", "10-Q"),
+        # nine months, same end, listed LAST (what the old code picked)
+        (eps, "2025-01-01", "2025-09-30", 1.00, "p", "10-Q"),
+        (eps, "2026-01-01", "2026-09-30", 5.00, "q3", "10-Q"),
+        (rev, "2025-01-01", "2025-09-30", 300e6, "p", "10-Q"),
+        (rev, "2026-01-01", "2026-09-30", 900e6, "q3", "10-Q"),
+        # a 10-K: full year only
+        (eps, "2024-01-01", "2024-12-31", 1.00, "pk", "10-K"),
+        (eps, "2025-01-01", "2025-12-31", 3.00, "fy", "10-K"),
+    ])
+    y = H.extract_yoy(facts, "q3")
+    assert y["eps_yoy"] is not None and abs(y["eps_yoy"] - 20.0) < 1e-6, (
+        f"EPS YoY {y['eps_yoy']} is not the quarter's +20%")
+    assert abs(y["rev_yoy"] - 10.0) < 1e-6, f"Rev YoY {y['rev_yoy']} != +10%"
+    assert H.filing_period(facts, "q3") == ("2026-07-01", "2026-09-30")
+    k = H.extract_yoy(facts, "fy")
+    assert k == {"rev_yoy": None, "eps_yoy": None}, (
+        f"a 10-K's full-year growth was offered as a quarter: {k}")
+    assert H.filing_period(facts, "fy") == (None, None)
+    # 12-week and 16-week fiscal quarters still count as quarters.
+    for s, e in (("2026-06-15", "2026-09-06"), ("2026-02-01", "2026-05-23")):
+        f2 = _xbrl([(eps, s, e, 1.0, "x", "10-Q")])
+        assert H.filing_period(f2, "x") == (s, e), f"{s}..{e} rejected"
+    # Same tag on both sides beats the first tag that happens to exist.
+    f3 = _xbrl([
+        (rev, "2026-07-01", "2026-09-30", 200e6, "z", "10-Q"),
+        ("RevenueFromContractWithCustomerExcludingAssessedTax",
+         "2026-07-01", "2026-09-30", 110e6, "z", "10-Q"),
+        ("RevenueFromContractWithCustomerExcludingAssessedTax",
+         "2025-07-01", "2025-09-30", 100e6, "zp", "10-Q"),
+    ])
+    assert abs(H.extract_yoy(f3, "z")["rev_yoy"] - 10.0) < 1e-6, (
+        "two different revenue tags were divided into each other")
+    assert H._one_year_earlier(date(2028, 2, 29)) == date(2027, 2, 28)
+    print("EDGAR quarter-only YoY OK")
+
+
+def test_edgar_yoy_needs_the_displayed_quarter():
+    """#2: until this quarter's 10-Q is filed, the newest filing is last
+    quarter's. Its YoY must not be painted under this quarter's date."""
+    _hr("EDGAR YoY only from the displayed quarter's own 10-Q")
+    import pandas as pd
+    from datetime import date, datetime, timedelta
+    with _offline_app() as app:
+        today = datetime.now().date()
+        rd = today - timedelta(days=3)
+        pe = pd.Timestamp(today.replace(day=1)) - pd.DateOffset(months=2)
+        app._earnings_db_full_cache = pd.DataFrame([{
+            "ticker": "ZZZ", "period_ending": pe,
+            "report_date": pd.Timestamp(rd), "surprise_eps_pct": 5.0,
+            "surprise_rev_pct": 1.0, "yoy_eps_pct": float("nan"),
+            "yoy_rev_pct": 8.0, "reported_eps": .2, "reported_rev": 50.0,
+            "source": "finviz", "report_date_proxy": False}])
+        app._earnings_tickers_cache = None
+        meta = {"earnings": rd.strftime("%b %d"), "eps_surprise": "+5.00%"}
+        this_q = (pe + pd.offsets.MonthEnd(1)).date()
+        last_q = (pe - pd.DateOffset(months=3) + pd.offsets.MonthEnd(1)).date()
+
+        def resolve(form, period):
+            app.current_recent_earnings = {
+                "form": form, "accession": "A", "file_date": today,
+                "report_date": period}
+            r = app._resolve_earnings_display("ZZZ", meta)
+            return r["needs_xbrl_yoy"], r["needs_finviz_yoy"]
+        assert resolve("10-Q", last_q) == (False, True), (
+            "last quarter's 10-Q was used for this quarter's YoY")
+        assert resolve("10-Q", this_q) == (True, False), (
+            "the matching 10-Q was not used")
+        assert resolve("10-K", this_q) == (False, True), (
+            "a 10-K (no quarterly figure) was used")
+    print("EDGAR displayed-quarter match OK")
+
+
+def test_chart_fills_missing_q4_from_finviz():
+    """#1 (chart half): a Q4 the parquet lacks is filled with finviz's
+    quarter, not the 10-K's full-year numbers."""
+    _hr("chart fills an interior Q4 hole from finviz")
+    import scan_sec as mod
+    import pandas as pd
+    from datetime import date
+    nan = float("nan")
+
+    def row(pe, rd, **k):
+        return dict({"ticker": "Q4X", "period_ending": pd.Timestamp(pe),
+                     "report_date": pd.Timestamp(rd), "reported_eps": .1,
+                     "reported_rev": 10.0, "surprise_eps_pct": 1.0,
+                     "surprise_rev_pct": 1.0, "yoy_eps_pct": 2.0,
+                     "yoy_rev_pct": 3.0, "source": "finviz",
+                     "report_date_proxy": False}, **k)
+    facts = _xbrl([
+        ("EarningsPerShareDiluted", "2024-01-01", "2024-12-31", 1.0, "pk", "10-K"),
+        ("EarningsPerShareDiluted", "2025-01-01", "2025-12-31", 9.0, "fy", "10-K"),
+    ])
+    with _offline_app() as app:
+        app._earnings_db_full_cache = pd.DataFrame(
+            [row("2025-09-01", "2025-11-04"), row("2026-03-01", "2026-05-05")])
+        app.earnings_db_path = str(Path(mod.SETTINGS_FILE).parent / "x.parquet")
+        Path(app.earnings_db_path).write_bytes(b"x")
+        app.fetcher.list_earnings_filings = lambda cik: [
+            {"form": "10-K", "accession": "fy", "file_date": date(2026, 2, 27),
+             "report_date": date(2025, 12, 31)}]
+        app._xbrl_get_or_fetch = lambda *a, **k: facts
+        app.fetcher.fetch_finviz_earnings = lambda sym, **k: [
+            row("2025-06-01", "2025-08-01"),      # older than local: ignored
+            row("2025-12-01", "2026-02-10", yoy_eps_pct=-7.0, yoy_rev_pct=nan)]
+        df, _c = app._load_chart_data_with_gap_fill(
+            "Q4X", app.earnings_db_path, cik="1")
+        pes = [str(x.date()) for x in df["period_ending"]]
+        assert pes == ["2025-09-01", "2025-12-01", "2026-03-01"], pes
+        q4 = df.iloc[1]
+        assert q4["yoy_eps_pct"] == -7.0, (
+            f"Q4 shows {q4['yoy_eps_pct']} (the 10-K's full year is +800%)")
+        assert bool(q4["_eps_yoy_fv"]), "the finviz fill lost its (f) marker"
+    print("interior Q4 fill OK")
+
+
+V260_TESTS = [
+    test_edgar_yoy_uses_the_quarter_only,
+    test_edgar_yoy_needs_the_displayed_quarter,
+    test_chart_fills_missing_q4_from_finviz,
+]
 
 
 def main():
@@ -3154,6 +3418,9 @@ def main():
     # v2.4.2: 52/53-week fiscal drift -> duplicate chart bars
     test_fiscal_quarter_drift_matching()
     test_edgar_gapfill_emits_no_duplicate_bars()
+    # v2.6.0 audit
+    for fn in V260_TESTS:
+        fn()
     # Reap the final Tk root on the main thread before the process exits,
     # so interpreter-shutdown GC has no leftover root to finalize on the
     # wrong thread (which would abort with Tcl_AsyncDelete after we've

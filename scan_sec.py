@@ -1225,6 +1225,17 @@ _XBRL_DOLLARS_PER_MILLION = 1_000_000.0
 # both be candidates for the same local row.
 _FISCAL_QUARTER_MATCH_DAYS = 45
 
+# What counts as "one fiscal quarter" when reading a period out of an EDGAR
+# filing. A filing's facts mix three-month, year-to-date and full-year
+# spans that all share the same end date, so the span LENGTH is the only
+# thing that tells the quarter apart from the rest. 75-120 days covers a
+# 12-week quarter (84 d) through a 16-week one (112 d, e.g. grocery filers)
+# and still excludes a 26-week half.
+_QUARTER_SPAN_MIN_DAYS = 75
+_QUARTER_SPAN_MAX_DAYS = 120
+# A fact's period end may sit a few days from the filing's reportDate.
+_QUARTER_END_TOLERANCE_DAYS = 7
+
 
 def _period_end_anchor(ts):
     """Last day of ``ts``'s month, as a ``datetime.date``.
@@ -3047,30 +3058,65 @@ class HistoricalLookup:
         return None
 
     @staticmethod
-    def filing_period(facts_dict, accession):
-        """Return (start_iso, end_iso) for the period this filing
-        primarily reports, by walking companyfacts entries whose
-        ``accn`` matches ``accession``. Income-statement period-flow
-        facts are preferred (they have both `start` and `end`); the
-        entry with the latest `end` wins. Returns (None, None) if
-        the filing isn't covered by us-gaap facts (foreign issuers,
-        small-caps without XBRL)."""
-        filing_facts = HistoricalLookup._facts_for_filing(facts_dict, accession)
-        if not filing_facts:
+    def filing_period(facts_dict, accession, report_date=None,
+                      tag_chain=None):
+        """Return (start_iso, end_iso) of the fiscal QUARTER this filing
+        reports, or (None, None) when it doesn't report one.
+
+        The length of the span is checked, not just its end. A 10-Q tags
+        the three-month AND the year-to-date figure with the same end
+        date, and a 10-K normally tags only the full year. Taking "the
+        fact with the latest end" therefore returned a 6-, 9- or 12-month
+        span about as often as the quarter, and its growth was painted as
+        the quarter's YoY (STRR Q3'26: -42.3% shown, +20.4% true).
+
+        ``report_date`` (the filing's period of report) pins the quarter
+        end; without it the filing's own latest period end is used.
+        ``tag_chain`` restricts the search to those tags. (None, None) is
+        the honest answer for a 10-K that carries no three-month fact, and
+        for filers with no us-gaap facts at all."""
+        spans = []
+        for f in HistoricalLookup._facts_for_filing(facts_dict, accession):
+            try:
+                s = datetime.strptime(f.get("start") or "", "%Y-%m-%d").date()
+                e = datetime.strptime(f.get("end") or "", "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                continue    # instant (balance-sheet) fact, or malformed
+            spans.append((s, e, f.get("tag")))
+        if not spans:
             return None, None
-        period_facts = [f for f in filing_facts
-                         if f.get("start") and f.get("end")]
-        if not period_facts:
+        anchor = report_date or max(e for _s, e, _t in spans)
+        quarters = {
+            (s, e) for s, e, tag in spans
+            if (tag_chain is None or tag in tag_chain)
+            and _QUARTER_SPAN_MIN_DAYS <= (e - s).days <= _QUARTER_SPAN_MAX_DAYS
+            and abs((e - anchor).days) <= _QUARTER_END_TOLERANCE_DAYS
+        }
+        if not quarters:
             return None, None
-        period_facts.sort(key=lambda f: f.get("end", ""))
-        rep = period_facts[-1]
-        return rep.get("start"), rep.get("end")
+        # Nearest the anchor, then nearest a 13-week quarter. The dates
+        # themselves break any remaining tie so the pick is deterministic.
+        s, e = min(quarters, key=lambda q: (
+            abs((q[1] - anchor).days), abs((q[1] - q[0]).days - 91), q))
+        return s.isoformat(), e.isoformat()
 
     @staticmethod
-    def extract_yoy(facts_dict, accession):
+    def _one_year_earlier(d):
+        try:
+            return d.replace(year=d.year - 1)
+        except ValueError:      # Feb 29
+            return d.replace(year=d.year - 1, day=28)
+
+    @staticmethod
+    def extract_yoy(facts_dict, accession, report_date=None):
         """Compute YoY % growth for Revenue + EPS at the period
         reported by ``accession``. Returns
         ``{"rev_yoy": float|None, "eps_yoy": float|None}``.
+
+        Only ever the QUARTER's growth: each metric's period comes from
+        ``filing_period``, which rejects year-to-date and full-year spans.
+        A metric with no three-month fact comes back None, never as some
+        other span's growth.
 
         Discovers the filing's exact reporting period by inspecting
         the (start, end) of facts whose ``accn`` matches the filing.
@@ -3087,52 +3133,37 @@ class HistoricalLookup:
         out = {"rev_yoy": None, "eps_yoy": None}
         if not facts_dict or not accession:
             return out
-        filing_facts = HistoricalLookup._facts_for_filing(facts_dict, accession)
-        if not filing_facts:
-            return out
-        # Drop instant facts (balance-sheet items have `end` but no
-        # `start`); we want period-flow facts (income statement).
-        period_facts = [f for f in filing_facts
-                         if f.get("start") and f.get("end")]
-        if not period_facts:
-            return out
-        # Pick the entry with the most recent `end` — that's the
-        # current period the filing primarily reports. The same
-        # filing also carries comparatives (prior FY/Q) at earlier
-        # `end` dates; we ignore those as the current-period anchor.
-        period_facts.sort(key=lambda f: f.get("end", ""))
-        rep = period_facts[-1]
-        cur_start = rep.get("start")
-        cur_end = rep.get("end")
-        if not cur_start or not cur_end:
-            return out
-        try:
-            cur_start_dt = datetime.strptime(cur_start, "%Y-%m-%d").date()
-            cur_end_dt = datetime.strptime(cur_end, "%Y-%m-%d").date()
-        except (ValueError, TypeError):
-            return out
-        try:
-            prior_start_dt = cur_start_dt.replace(year=cur_start_dt.year - 1)
-            prior_end_dt = cur_end_dt.replace(year=cur_end_dt.year - 1)
-        except ValueError:
-            return out
-        prior_start = prior_start_dt.isoformat()
-        prior_end = prior_end_dt.isoformat()
         for tag_chain, key, floor in (
             (HistoricalLookup.YOY_REVENUE_TAGS, "rev_yoy", _YOY_MIN_BASE_REV_RAW),
             (HistoricalLookup.YOY_EPS_TAGS, "eps_yoy", _YOY_MIN_BASE_EPS),
         ):
-            cur = HistoricalLookup._find_fact_by_period(
-                facts_dict, tag_chain, cur_start, cur_end,
-                tolerance_days=0,
-            )
-            # Prior-year lookup tolerates ±7-day drift (52/53-week
-            # fiscal calendars shift the year-prior period by a few
-            # days vs. an exact 365-day rollback).
-            prior = HistoricalLookup._find_fact_by_period(
-                facts_dict, tag_chain, prior_start, prior_end,
-                tolerance_days=7,
-            )
+            cur_start, cur_end = HistoricalLookup.filing_period(
+                facts_dict, accession, report_date, tag_chain)
+            if not cur_start or not cur_end:
+                continue
+            prior_start, prior_end = (
+                HistoricalLookup._one_year_earlier(
+                    datetime.strptime(d, "%Y-%m-%d").date()).isoformat()
+                for d in (cur_start, cur_end))
+            # Compare a tag with ITSELF first: "Revenues" and "Revenue
+            # from contracts" are different totals at many filers, so one
+            # quarter of each is not a growth rate. Crossing tags is only
+            # the fallback, for a filer that switched tags in between.
+            cur = prior = None
+            for chain in [(t,) for t in tag_chain] + [tag_chain]:
+                cur = HistoricalLookup._find_fact_by_period(
+                    facts_dict, chain, cur_start, cur_end,
+                    tolerance_days=0,
+                )
+                # Prior-year lookup tolerates ±7-day drift (52/53-week
+                # fiscal calendars shift the year-prior period by a few
+                # days vs. an exact 365-day rollback).
+                prior = HistoricalLookup._find_fact_by_period(
+                    facts_dict, chain, prior_start, prior_end,
+                    tolerance_days=7,
+                )
+                if cur is not None and prior is not None:
+                    break
             # Small-base floor (== the parquet + ty=ea policy): skip a YoY
             # whose prior-year denominator is below the meaningful threshold.
             if (cur is not None and prior is not None
@@ -5780,13 +5811,19 @@ class ScannerApp(tk.Tk):
         # YoY backfill arming. For a new quarter the 10-Q isn't filed yet,
         # so we use the live ty=ea page (greyed "(f)") instead of XBRL;
         # otherwise the XBRL gap-filler arms when Finviz + parquet both
-        # left a YoY hole.
+        # left a YoY hole AND the filing in hand covers the quarter on
+        # display. Companies report days to weeks before the 10-Q lands, so
+        # in between the newest filing is still LAST quarter's, and its YoY
+        # was being painted under this quarter's date. A 10-K carries no
+        # quarter either. Both cases use the ty=ea page instead.
         if is_new_quarter:
             needs_xbrl_yoy = False
             needs_finviz_yoy = True
         else:
-            needs_xbrl_yoy = (eps_yoy_val is None or rev_yoy_val is None) and bool(rec.get("accession"))
-            needs_finviz_yoy = False
+            yoy_hole = eps_yoy_val is None or rev_yoy_val is None
+            needs_xbrl_yoy = yoy_hole and self._filing_covers_quarter(
+                rec, period_ending)
+            needs_finviz_yoy = yoy_hole and not needs_xbrl_yoy
 
         # Base flags come from the matched parquet row — the WRONG quarter
         # for a new-quarter row, so suppress them (the ty=ea backfill
@@ -5862,6 +5899,21 @@ class ScannerApp(tk.Tk):
     # Mirrors the upstream pipeline's own dedup order (finviz > zacks >
     # finnhub); lower sorts first / wins.
     _SOURCE_RANK = {"finviz": 0, "zacks": 1, "finnhub": 2}
+
+    @staticmethod
+    def _filing_covers_quarter(rec, period_ending):
+        """True when ``rec`` (a ``scrape_sec_data`` earnings filing) is the
+        10-Q for the fiscal quarter ``period_ending``. Uses the same
+        month-end distance test the chart's filing matcher does."""
+        if (not rec or rec.get("form") != "10-Q" or not rec.get("accession")
+                or rec.get("report_date") is None or period_ending is None):
+            return False
+        try:
+            return abs((rec["report_date"]
+                        - _period_end_anchor(period_ending)).days
+                       ) <= _FISCAL_QUARTER_MATCH_DAYS
+        except (TypeError, ValueError, AttributeError):
+            return False
 
     @classmethod
     def _drop_impossible_periods(cls, sub):
@@ -6169,7 +6221,8 @@ class ScannerApp(tk.Tk):
                 self._oneliner_cache.popitem(last=False)
             return (snippet, full)
 
-    def _kickoff_main_yoy_backfill(self, sym, cik, accession):
+    def _kickoff_main_yoy_backfill(self, sym, cik, accession,
+                                   report_date=None):
         """Fire a daemon thread to compute YoY %s from EDGAR XBRL
         companyfacts and patch ``lbl_eps_yoy`` / ``lbl_rev_yoy`` in
         place when they're still empty.
@@ -6197,7 +6250,8 @@ class ScannerApp(tk.Tk):
                 facts = self._xbrl_get_or_fetch(cik_padded, ua)
                 if not facts:
                     return
-                yoy = HistoricalLookup.extract_yoy(facts, accession)
+                yoy = HistoricalLookup.extract_yoy(
+                    facts, accession, report_date)
             except Exception as exc:
                 _log.debug("XBRL YoY backfill failed for %s: %s",
                            sym, type(exc).__name__)
@@ -6432,7 +6486,11 @@ class ScannerApp(tk.Tk):
                 accession = matching.get("accession")
                 if not accession:
                     continue
-                start, end = HistoricalLookup.filing_period(facts, accession)
+                # The QUARTER's period, so a 10-K (full year only) fills
+                # nothing here rather than a year's figure into one
+                # quarter. Pass 4 covers those rows from finviz.
+                start, end = HistoricalLookup.filing_period(
+                    facts, accession, matching.get("report_date"))
                 # Reported EPS / Rev — only filled when the XBRL filing
                 # period was resolvable (start+end found). Surprise %s
                 # are NOT touched here (no XBRL source).
@@ -6457,7 +6515,8 @@ class ScannerApp(tk.Tk):
                 need_eps_yoy = pd.isna(row.get("yoy_eps_pct"))
                 need_rev_yoy = pd.isna(row.get("yoy_rev_pct"))
                 if need_eps_yoy or need_rev_yoy:
-                    yoy = HistoricalLookup.extract_yoy(facts, accession)
+                    yoy = HistoricalLookup.extract_yoy(
+                        facts, accession, matching.get("report_date"))
                     ey = yoy.get("eps_yoy")
                     ry = yoy.get("rev_yoy")
                     if ey is not None and need_eps_yoy:
@@ -6512,7 +6571,8 @@ class ScannerApp(tk.Tk):
                     accession = f.get("accession")
                     if not accession:
                         continue
-                    start, end = HistoricalLookup.filing_period(facts, accession)
+                    start, end = HistoricalLookup.filing_period(
+                        facts, accession, rd)
                     eps_val = rev_val = None
                     if start and end:
                         eps_val = HistoricalLookup._find_fact_by_period(
@@ -6521,7 +6581,7 @@ class ScannerApp(tk.Tk):
                         rev_val = HistoricalLookup._find_fact_by_period(
                             facts, HistoricalLookup.YOY_REVENUE_TAGS, start, end, 0,
                         )
-                    yoy = HistoricalLookup.extract_yoy(facts, accession)
+                    yoy = HistoricalLookup.extract_yoy(facts, accession, rd)
                     synth = {
                         "ticker": sym.upper().strip(),
                         "period_ending": pe_norm,
@@ -6639,20 +6699,27 @@ class ScannerApp(tk.Tk):
                     df.at[i, "_rev_yoy_fv"] = True
                     counts["finviz"] += 1
 
-            # (b) Append quarters newer than the parquet's latest period.
-            latest_pe = None
-            if "period_ending" in df.columns:
-                pes = df["period_ending"].dropna()
-                if not pes.empty:
-                    latest_pe = pd.Timestamp(pes.max())
+            # (b) Append quarters the rows so far don't have: newer than
+            #     the parquet's latest period, or a hole inside its range
+            #     (typically a Q4, which EDGAR's 10-K can't supply as a
+            #     quarter). Never anything older than the local history.
+            existing_pe = (
+                [_period_end_anchor(x)
+                 for x in df["period_ending"].dropna().tolist()]
+                if "period_ending" in df.columns else []
+            )
             existing_rd = (
                 [pd.Timestamp(x) for x in df["report_date"].dropna().tolist()]
                 if "report_date" in df.columns else []
             )
             new_rows = []
             for r in ea_rows:
-                pe = pd.Timestamp(r["period_ending"])
-                if latest_pe is not None and pe <= latest_pe:
+                pe_end = _period_end_anchor(r["period_ending"])
+                if existing_pe and (
+                        pe_end < min(existing_pe)
+                        or any(abs((pe_end - x).days)
+                               <= _FISCAL_QUARTER_MATCH_DAYS
+                               for x in existing_pe)):
                     continue
                 # Defend against double-adding a quarter an orphan proxy
                 # already covers: skip if an existing row reports within
@@ -8804,6 +8871,8 @@ class ScannerApp(tk.Tk):
             self._kickoff_main_yoy_backfill(
                 self.current_symbol, self.current_cik,
                 resolved["sec_accession"],
+                (getattr(self, "current_recent_earnings", None)
+                 or {}).get("report_date"),
             )
 
         # Async live-finviz (ty=ea) YoY backfill — fires for a
