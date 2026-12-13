@@ -384,7 +384,8 @@ def test_wave1_settings_load_boundary_hardening():
             wbackup = wp.read_bytes() if wp.exists() else None
             try:
                 wp.write_text(json.dumps({"items": [
-                    {"url": "https://x/y", "title": "t"}, "garbage", 42,
+                    {"url": "https://x/y", "headline": "t",
+                     "date": "2026-01-02"}, "garbage", 42,
                 ]}), encoding="utf-8")
                 loaded = rw.load_cache()
                 assert loaded and all(isinstance(i, dict) for i in loaded), (
@@ -2430,14 +2431,14 @@ def test_wire_feeds_and_circuit_breaker():
         assert len(calls) == 2, "healthy feeds stopped running"
 
         # after cooldown: exactly ONE probe attempt, not the full ladder
-        rw._circuit_until["ST"] = _t.time() - 1
+        rw._circuit_until["ST"] = _t.monotonic() - 1
         cycle()
         assert len(st_calls()) == 1, "half-open probe used the retry ladder"
         assert "ST" in rw.circuit_state(), "circuit did not re-arm"
 
         # recovery closes it automatically — no restart needed
         dead.clear()
-        rw._circuit_until["ST"] = _t.time() - 1
+        rw._circuit_until["ST"] = _t.monotonic() - 1
         cycle()
         assert rw.statuses["ST"] == "OK" and not rw.circuit_state(), \
             "circuit did not close after the origin recovered"
@@ -3763,7 +3764,88 @@ def test_lost_ticker_is_flagged():
     print("lost ticker flag OK")
 
 
+def test_wire_cache_keeps_a_week():
+    """#10: the cache is limited by age, not by the first five hours."""
+    _hr("wire cache keeps 7 days, newest first")
+    import json
+    import scan_sec as mod
+    with _temp_state():
+        rw = mod.RSSWorker()
+        week = [_item(_days_ago(d), "%02d:%02d%s" % (h % 12 or 12, m,
+                                                    "AM" if h < 12 else "PM"),
+                      "d%d h%d m%d" % (d, h, m))
+                for d in range(10) for h in range(6, 20) for m in range(0, 60, 6)]
+        got = rw.merge_into_cache(list(reversed(week)))
+        days = {i["date"] for i in got}
+        assert _days_ago(6) in days, (
+            f"only {len(got)} items / {len(days)} day(s) survived")
+        assert _days_ago(8) not in days, "older than 7 days was kept"
+        keys = [mod._item_sort_key(i) for i in got]
+        assert keys == sorted(keys, reverse=True), "cache is not newest first"
+        # one late headline doesn't evict anything recent
+        n = len(got)
+        rw.CACHE_MAX_ITEMS = n
+        top = rw.merge_into_cache([_item(_days_ago(0), "11:59PM", "late")])
+        assert top[0]["headline"] == "late" and len(top) == n
+        assert top[-1]["date"] == min(i["date"] for i in top)
+        # not rewritten every minute, but nothing is lost on close
+        on_disk = json.loads(mod.WIRE_CACHE_PATH.read_text("utf-8"))["items"]
+        assert all(i["headline"] != "late" for i in on_disk), (
+            "the whole file is rewritten on every merge")
+        rw.flush()
+        on_disk = json.loads(mod.WIRE_CACHE_PATH.read_text("utf-8"))["items"]
+        assert on_disk[0]["headline"] == "late"
+        rw2 = mod.RSSWorker()
+        assert len(rw2.get_items_snapshot()) == n
+        # junk rows in a damaged file are skipped, not fatal
+        mod.WIRE_CACHE_PATH.write_text(json.dumps({"items": [
+            {"headline": None, "date": _days_ago(0)}, 7,
+            _item(_days_ago(0), "09:00AM", "fine")]}), encoding="utf-8")
+        assert [i["headline"] for i in mod.RSSWorker().load_cache()] == ["fine"]
+    print("wire cache OK")
+
+
+def test_wire_loop_survives_and_dots_age():
+    """#19: an unexpected error must not end the wire loop, and a green dot
+    must mean the wire is still being read."""
+    _hr("wire loop survives any error; stale OK is not green")
+    import time
+    import scan_sec as mod
+    with _temp_state():
+        rw = mod.RSSWorker()
+        runs = []
+
+        def fetch():
+            runs.append(1)
+            if len(runs) >= 3:
+                rw.running = False
+            raise RuntimeError("can't start new thread")
+        rw.fetch_feeds = fetch
+        real = mod.time.sleep
+        mod.time.sleep = lambda s: None
+        try:
+            try:
+                rw.run_loop()
+            except RuntimeError:
+                pass
+        finally:
+            mod.time.sleep = real
+        assert len(runs) == 3, f"the loop died after {len(runs)} run(s)"
+        rw = mod.RSSWorker()
+        rw._apply_status("PR", "OK"); rw._apply_status("ST", "OK")
+        assert rw.display_status("PR") == "OK"
+        assert rw.display_status("YH") is None, "untried is not an error"
+        for c in ("PR", "ST"):
+            rw._last_ok_at[c] = time.monotonic() - 300
+        assert rw.display_status("PR") == "ERR", "stale wire still green"
+        assert rw.display_status("ST") == "OK", (
+            "Stocktitan is only polled every 5 minutes; that isn't stale")
+    print("wire loop OK")
+
+
 V260_TESTS = [
+    test_wire_cache_keeps_a_week,
+    test_wire_loop_survives_and_dots_age,
     test_class_shares_have_one_spelling,
     test_tv_mode_ignores_ordinary_browser_tabs,
     test_lost_ticker_is_flagged,

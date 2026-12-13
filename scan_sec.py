@@ -745,6 +745,23 @@ class CIKResolver:
 # ==============================================================================
 # INTERNAL RSS WORKER
 # ==============================================================================
+@lru_cache(maxsize=2048)
+def _clock_minutes(text):
+    """Minutes since midnight for "09:05AM", or -1 when unreadable. Cached:
+    sorting a week of wires asks for the same ~1,440 values every minute."""
+    try:
+        t = datetime.strptime(text, "%I:%M%p")
+    except (ValueError, TypeError):
+        return -1
+    return t.hour * 60 + t.minute
+
+
+def _item_sort_key(item):
+    """Newest first (with reverse=True) by date, then time. An item with no
+    usable time sorts after the timed ones of its day."""
+    return (item.get("date") or "", _clock_minutes(item.get("time") or ""))
+
+
 class RSSWorker:
     # Minimum seconds between successive ``fetch_feeds`` calls. Manual
     # refresh and the 60s loop both pull through ``fetch_feeds``; this
@@ -783,6 +800,18 @@ class RSSWorker:
     # can't park a feed for a day).
     RETRY_AFTER_MAX = 3600.0
     RETRY_AFTER_FALLBACK = 300.0
+    # --- cache -------------------------------------------------------------
+    # Age is the real limit; the count only bounds memory and disk if a feed
+    # misbehaves. It was 500, which the feeds fill in about five hours, so
+    # the "7 days" the 48h filter and Historical Lookup rely on never
+    # existed. Roughly 100 headlines an hour puts a week near 12,000.
+    CACHE_DAYS = 7
+    CACHE_MAX_ITEMS = 15_000
+    # The file is several MB when full; don't rewrite it every minute. It is
+    # also written on close. A crash loses a few minutes of headlines the
+    # feeds will mostly serve again.
+    SAVE_MIN_INTERVAL = 300.0
+    LOOP_SEC = 60.0
 
     # Single source of truth for the wire feeds. The status indicators in
     # the UI are built from these codes, so adding/removing a feed here
@@ -822,7 +851,12 @@ class RSSWorker:
         # (code, url) pairs; per-feed minimum interval kept alongside.
         self.feeds = [(c, u) for c, u, _iv in self.FEEDS]
         self._min_interval = {c: iv for c, _u, iv in self.FEEDS}
-        self._last_pull_at = {c: 0.0 for c, _u, _iv in self.FEEDS}
+        # All intervals below use the monotonic clock: a wall-clock step (NTP,
+        # a manual change) could otherwise freeze or rush the polling. "Never"
+        # is -inf, not 0: monotonic time starts near 0 at boot.
+        never = float("-inf")
+        self._last_pull_at = {c: never for c, _u, _iv in self.FEEDS}
+        self._last_ok_at = {c: never for c, _u, _iv in self.FEEDS}
         self.statuses = {code: None for code, url in self.feeds}
         # Consecutive-failure count per feed, driving the ERR hysteresis
         # in ``_apply_status``. Any success resets it immediately.
@@ -834,8 +868,11 @@ class RSSWorker:
         # manual refresh (C3). Independent of the fetch dedupe lock.
         self._cache_lock = threading.Lock()
         self._fetch_lock = threading.Lock()
-        self._last_fetch_at = 0.0
+        self._last_fetch_at = never
         self._last_fetch_items: list = []
+        self._save_lock = threading.Lock()
+        self._last_save_at = never
+        self._unsaved = False
         # In-memory mirror of the wires cache (E2). Populated lazily by
         # ``get_items`` and refreshed atomically inside merge_into_cache
         # (under ``_cache_lock``). Eliminates the disk read each
@@ -990,17 +1027,18 @@ class RSSWorker:
                 _log.warning("RSS %s: origin recovered — circuit closed", code)
             self._fail_streaks[code] = 0
             self._circuit_until[code] = 0.0
+            self._last_ok_at[code] = time.monotonic()
             self.statuses[code] = "OK"
             return
         streak = self._fail_streaks.get(code, 0) + 1
         self._fail_streaks[code] = streak
         if retry_after is not None:
             delay = max(0.0, min(float(retry_after), self.RETRY_AFTER_MAX))
-            self._circuit_until[code] = time.time() + delay
+            self._circuit_until[code] = time.monotonic() + delay
             _log.warning("RSS %s: origin rate-limited us (429); honouring "
                          "its Retry-After of %.0fs", code, delay)
         elif streak >= self.CIRCUIT_TRIP_FAILURES:
-            self._circuit_until[code] = time.time() + self.CIRCUIT_COOLDOWN
+            self._circuit_until[code] = time.monotonic() + self.CIRCUIT_COOLDOWN
             _log.warning("RSS %s: %d consecutive failures — skipping it for "
                          "%.0f min (one probe after that)",
                          code, streak, self.CIRCUIT_COOLDOWN / 60.0)
@@ -1021,13 +1059,24 @@ class RSSWorker:
         #     hadn't been tried yet. Neither was true; it was refusing us.
         if (streak >= self.FAIL_STREAK_TO_ERR
                 or self.statuses.get(code) is None
-                or self._circuit_until.get(code, 0.0) > time.time()):
+                or self._circuit_until.get(code, 0.0) > time.monotonic()):
             self.statuses[code] = "ERR"
+
+    def display_status(self, code):
+        """The status to SHOW. A wire is only green while it is actually
+        being read: if the loop has died, or the PC just woke up, the last
+        "OK" is old news and the dot goes red until a pull succeeds."""
+        status = self.statuses.get(code)
+        if status == "OK":
+            limit = 4 * self.LOOP_SEC + 2 * self._min_interval.get(code, 0.0)
+            if time.monotonic() - self._last_ok_at.get(code, 0.0) > limit:
+                return "ERR"
+        return status
 
     def circuit_state(self):
         """``{code: seconds_until_next_probe}`` for open circuits only.
         Read-only view for diagnostics/tests."""
-        now_t = time.time()
+        now_t = time.monotonic()
         return {c: round(t - now_t, 1)
                 for c, t in self._circuit_until.items() if t > now_t}
 
@@ -1046,7 +1095,7 @@ class RSSWorker:
         # refresh): if a fetch happened within MIN_FETCH_INTERVAL,
         # return the cached result instead of re-hitting origins.
         with self._fetch_lock:
-            now_t = time.time()
+            now_t = time.monotonic()
             if now_t - self._last_fetch_at < self.MIN_FETCH_INTERVAL:
                 cached = list(self._last_fetch_items)
                 # Flag travels with the return value, so it can't be
@@ -1069,7 +1118,7 @@ class RSSWorker:
             # 60s loop, and hammering them past their limit just parks the
             # feed in a 429 penalty box (permanently red indicator).
             floor = self._min_interval.get(code, 0.0)
-            if floor and now_t - self._last_pull_at.get(code, 0.0) < floor:
+            if floor and now_t - self._last_pull_at[code] < floor:
                 continue
             # 1 attempt for a half-open probe, full ladder when healthy.
             due.append((code, url, 1 if until else self.WIRE_ATTEMPTS))
@@ -1093,7 +1142,7 @@ class RSSWorker:
                 code = future_to_code[fut]
                 # Stamp the attempt (not just successes) so a feed with a
                 # per-feed floor can't be re-hit every cycle while failing.
-                self._last_pull_at[code] = time.time()
+                self._last_pull_at[code] = time.monotonic()
                 try:
                     _code, status, feed_items, retry_after = fut.result()
                 except Exception as exc:
@@ -1118,24 +1167,42 @@ class RSSWorker:
             else:
                 cached = self.load_cache()
             seen = set(i.get("url") for i in cached if i.get("url"))
-            merged = list(cached)
-            count_new = 0
+            fresh = []
             for it in new_items:
                 u = it.get("url")
                 if u and u not in seen:
-                    merged.insert(0, it)
+                    fresh.append(it)
                     seen.add(u)
-                    count_new += 1
-            cutoff = (_now_et() - timedelta(days=7)).date().isoformat()
-            merged = [m for m in merged if m.get("date", "") >= cutoff]
-            merged = merged[:500]
-            if count_new > 0 or not cached:
-                self.save_cache(merged)
+            cutoff = (_now_et() - timedelta(days=self.CACHE_DAYS)
+                      ).date().isoformat()
+            merged = [m for m in fresh + cached
+                      if (m.get("date") or "") >= cutoff]
+            # Sort before capping, so what falls off the end is the oldest
+            # headline and not whichever feed was merged first.
+            merged.sort(key=_item_sort_key, reverse=True)
+            del merged[self.CACHE_MAX_ITEMS:]
             self._items_mirror = merged
             self._items_loaded = True
-            if count_new > 0:
+            if fresh:
                 self.merge_seq += 1
-            return merged
+            if fresh or not cached:
+                self._unsaved = True
+        self.flush(force=False)
+        return merged
+
+    def flush(self, force=True):
+        """Write unsaved headlines to disk, outside the cache lock so a
+        reader never waits for a multi-megabyte write."""
+        with self._save_lock:
+            due = (time.monotonic() - self._last_save_at
+                   >= self.SAVE_MIN_INTERVAL)
+            if not self._unsaved or not (force or due):
+                return
+            with self._cache_lock:
+                items = list(self._items_mirror)
+                self._unsaved = False
+            self._last_save_at = time.monotonic()
+            self.save_cache(items)
 
     def get_items_snapshot(self):
         """In-memory snapshot of the wires cache for read-only consumers.
@@ -1157,19 +1224,20 @@ class RSSWorker:
                 # element would otherwise make merge_into_cache's
                 # ``i.get(...)`` raise AttributeError and kill the RSS
                 # daemon thread for the whole session.
-                return [i for i in items if isinstance(i, dict)]
-            except (json.JSONDecodeError, OSError, KeyError,
-                    AttributeError, TypeError):
+                # Same for a headline or date that isn't text.
+                return [i for i in items if isinstance(i, dict)
+                        and isinstance(i.get("headline"), str)
+                        and isinstance(i.get("date"), str)]
+            except (json.JSONDecodeError, OSError, KeyError, ValueError,
+                    AttributeError, TypeError, RecursionError):
                 pass
         return []
 
     def save_cache(self, items):
         try:
-            temp = WIRE_CACHE_PATH.with_suffix(".tmp")
-            with open(temp, "w", encoding="utf-8") as f: json.dump({"items": items}, f, indent=2)
-            os.replace(temp, WIRE_CACHE_PATH)
-        except (OSError, TypeError):
-            pass
+            _atomic_write_json(WIRE_CACHE_PATH, {"items": items})
+        except (OSError, TypeError, ValueError) as exc:
+            _log.warning("wire cache not saved (%s)", type(exc).__name__)
 
     def run_loop(self):
         self.running = True
@@ -1177,13 +1245,14 @@ class RSSWorker:
             try:
                 new_items = self.fetch_feeds()
                 self.merge_into_cache(new_items)
-            except (requests.RequestException, OSError, KeyError, TypeError,
-                    ValueError, AttributeError) as e:
+            except Exception as e:
+                # Broad on purpose: whatever escaped here used to end this
+                # thread, and with it all wire news for the session.
                 # Log only the exception type — full ``e`` repr can carry
                 # the requested URL (publisher RSS endpoints) and may
                 # land in console screenshots.
                 _log.warning("RSS loop error: %s", type(e).__name__)
-            time.sleep(60)
+            time.sleep(self.LOOP_SEC)
 
     def start(self):
         t = threading.Thread(target=self.run_loop, daemon=True)
@@ -1568,6 +1637,10 @@ class DataFetcher:
     def close(self):
         self.rss_worker.running = False
         try:
+            self.rss_worker.flush()
+        except Exception:
+            pass
+        try:
             self.session.close()
         except Exception:
             pass
@@ -1754,11 +1827,11 @@ class DataFetcher:
     def _sec_throttle(self):
         # SEC fair-access throttle (10 req/s cap).
         with self._sec_lock:
-            now_t = time.time()
+            now_t = time.monotonic()
             wait = MIN_SEC_INTERVAL - (now_t - self.last_sec_time)
             if wait > 0:
                 time.sleep(wait)
-            self.last_sec_time = time.time()
+            self.last_sec_time = time.monotonic()
 
     @staticmethod
     def _max_filing_date(dates):
@@ -2109,10 +2182,10 @@ class DataFetcher:
         try:
             with self._scrape_lock:
                 interval = self.finviz_min_interval
-                now = time.time()
+                now = time.monotonic()
                 if now - self.last_scrape_time < interval:
                     time.sleep(interval - (now - self.last_scrape_time))
-                self.last_scrape_time = time.time()
+                self.last_scrape_time = time.monotonic()
             url = f"https://finviz.com/quote.ashx?t={url_quote(sym, safe='')}&ty=ea"
             r = self.session.get(url, headers=BROWSER_HEADERS, timeout=10,
                                  stream=True)
@@ -2153,10 +2226,10 @@ class DataFetcher:
         self.finviz_status = None
         with self._scrape_lock:
             interval = self.finviz_min_interval
-            now = time.time()
+            now = time.monotonic()
             if now - self.last_scrape_time < interval:
                 time.sleep(interval - (now - self.last_scrape_time))
-            self.last_scrape_time = time.time()
+            self.last_scrape_time = time.monotonic()
         
         url = f"https://finviz.com/quote.ashx?t={url_quote(symbol, safe='')}&p=d"
         # ``fetch_ok`` travels with the result: finviz_status is shared by
@@ -5137,7 +5210,7 @@ class ScannerApp(tk.Tk):
             self.watch_thread.set_mode(self.watch_mode.get())
 
     def status_loop(self):
-        rss_stats = self.fetcher.rss_worker.statuses
+        rss = self.fetcher.rss_worker
         c = self.colors
         # Cache the last applied color per indicator so a steady-state
         # session (5 indicators × 86400 ticks/day = ~430k redundant
@@ -5147,7 +5220,7 @@ class ScannerApp(tk.Tk):
         last = self._last_indicator_colors
         theme = self.theme_mode
         for code, _url, _iv in RSSWorker.FEEDS:
-            s = rss_stats.get(code)
+            s = rss.display_status(code)
             color = c["STATUS_WAIT"]
             if s == "OK": color = c["STATUS_OK"]
             elif s == "ERR": color = c["STATUS_ERR"]
@@ -5655,18 +5728,7 @@ class ScannerApp(tk.Tk):
         self._set_last_refreshed_now(failed=failed)
 
     @staticmethod
-    def _item_sort_key(item):
-        """Newest first by date, then time. An item with no usable time
-        sorts after the timed ones of its day."""
-        try:
-            t = datetime.strptime(item.get("time") or "", "%I:%M%p")
-            minutes = t.hour * 60 + t.minute
-        except (ValueError, TypeError):
-            minutes = -1
-        return (item.get("date") or "", minutes)
-
-    @classmethod
-    def _merge_items(cls, wires, fv_items):
+    def _merge_items(wires, fv_items):
         """One feed out of the wires and Finviz's news: duplicates
         dropped (a wire wins over Finviz's copy), newest first."""
         seen_urls = set(); seen_headlines = set(); merged = []
@@ -5678,7 +5740,7 @@ class ScannerApp(tk.Tk):
             if u: seen_urls.add(u)
             seen_headlines.add(clean_head)
             merged.append(i)
-        merged.sort(key=cls._item_sort_key, reverse=True)
+        merged.sort(key=_item_sort_key, reverse=True)
         return merged
 
     # ------------------------------------------------------------------
