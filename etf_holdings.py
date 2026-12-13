@@ -38,7 +38,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from etf_map import norm_symbol
+try:                        # inside Trade Scanner Client's package
+    from . import etf_library
+    from .etf_map import norm_symbol
+except ImportError:         # beside Morning Scanner's script
+    import etf_library
+    from etf_map import norm_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +55,7 @@ else:
     _BUNDLED_DIR = _RUNTIME_DIR
 
 DEFAULT_FILE_NAME = "etf_holdings.json"
-DEFAULT_WRITABLE_PATH = _RUNTIME_DIR / DEFAULT_FILE_NAME
+DEFAULT_WRITABLE_PATH = etf_library.default_path(DEFAULT_FILE_NAME, _RUNTIME_DIR)
 BUNDLED_BASELINE_PATH = _BUNDLED_DIR / DEFAULT_FILE_NAME
 
 # See scan_sec._open_exclusive_temp for the full rationale. Local copy
@@ -155,6 +160,7 @@ class EtfHoldings:
         self._profiles: dict[str, dict] = {}
         # Reverse (derived): {STOCK: [{etf, mult, weight, category, sector_label}]}
         self._holders: dict[str, list[dict]] = {}
+        self._loaded_mtime: Optional[int] = None
         self._seed_writable_from_bundle()
         self.reload()
 
@@ -175,6 +181,7 @@ class EtfHoldings:
 
     def reload(self) -> None:
         with self._lock:
+            self._loaded_mtime = self._mtime()
             data = self._read_json(self._path)
             if data is None and self._path != BUNDLED_BASELINE_PATH:
                 logger.warning(
@@ -183,6 +190,22 @@ class EtfHoldings:
                 )
                 data = self._read_json(BUNDLED_BASELINE_PATH)
             self._apply(data or {})
+
+    def _mtime(self) -> Optional[int]:
+        try:
+            return self._path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def reload_if_changed(self) -> bool:
+        """Pick up a refresh made by the other program. Cheap enough to
+        call every minute; True when there was something new."""
+        with self._lock:
+            now = self._mtime()
+            if now is None or now == self._loaded_mtime:
+                return False
+            self.reload()
+            return True
 
     def get_profile(self, symbol: str) -> Optional[dict]:
         """Return the ETF's profile dict if ``symbol`` IS a known
@@ -253,6 +276,7 @@ class EtfHoldings:
             else:
                 self._backup_existing(self._path)
             self._write_atomic(self._path, payload)
+            self._loaded_mtime = self._mtime()
             self._apply(payload)
 
     def snapshot_profiles(self) -> dict:
@@ -277,17 +301,11 @@ class EtfHoldings:
             pass
 
     def _seed_writable_from_bundle(self) -> None:
-        try:
-            if (
-                self._path == DEFAULT_WRITABLE_PATH
-                and not self._path.exists()
-                and BUNDLED_BASELINE_PATH.exists()
-                and BUNDLED_BASELINE_PATH != self._path
-            ):
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(BUNDLED_BASELINE_PATH, self._path)
-        except OSError:
-            pass
+        """Same rule as EtfMap: the newest known map ends up in the
+        shared library."""
+        if self._path == DEFAULT_WRITABLE_PATH:
+            etf_library.adopt_newest(self._path, (
+                _RUNTIME_DIR / DEFAULT_FILE_NAME, BUNDLED_BASELINE_PATH))
 
     @staticmethod
     def _read_json(path: Path) -> Optional[dict]:

@@ -1,6 +1,6 @@
 # Morning Scanner
 
-![version](https://img.shields.io/badge/version-2.6.0-blue) ![platform](https://img.shields.io/badge/platform-Windows-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
+![version](https://img.shields.io/badge/version-2.6.1-blue) ![platform](https://img.shields.io/badge/platform-Windows-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
 
 A real-time news, SEC filing, and earnings scanner for active traders on Windows. Morning Scanner floats above your charting platform, automatically detects which ticker you're viewing, and pulls up relevant news headlines, SEC filing activity, float and short data, earnings proximity, and more — switching automatically as you change symbols.
 
@@ -34,7 +34,7 @@ Class shares work in all three modes. `BRK.B`, `BRK/B` and `BRK-B` are treated a
 - **Earnings row** — earnings date, EPS surprise, sales surprise, and EPS / revenue YoY on a dedicated togglable row, color-coded by proximity, with a future-date suppression safeguard.
 - **Earnings chart** — double-click any earnings label to open a per-quarter chart (YoY % and Surprise % bars on outlier-robust axes, click-to-highlight a quarter, live color editor). The chart shows a configurable history window — 5 years by default — and can draw that window at a **fixed** width so bars stay the same size on every ticker (see [Earnings chart history window](#earnings-chart-history-window)). Reads an optional earnings-history parquet you supply (see [Optional earnings data](#optional-earnings-data)).
 - **Historical Lookup** — surfaces news and SEC EDGAR filings around any date for the active symbol, with async one-line summaries for filing rows. It draws on three sources: your cached wires (the last 7 days), SEC EDGAR full-text search (years), and optionally Polygon (see [API keys](#api-keys--privacy)). Every filing gets its own row, and insider (Form 4) and ownership (13D / 13G) rows name the person or holder. Note that RSS wires are *current-news* formats with no archive, so the wire cache holds what the scanner collected **while it was running**; for anything else, EDGAR and Polygon are what reach back.
-- **ETF coverage** — two indicators driven by JSON maps you can refresh from Settings:
+- **ETF coverage** — two indicators driven by a local ETF library you can refresh from Settings (see [ETF library](#etf-library)):
   - **Single-stock ETF** — flags any active symbol covered by a leveraged / inverse single-stock ETF (and, when the symbol *is* one, what it tracks). The map covers five issuers: Direxion, GraniteShares, T-Rex, Tradr, and Defiance.
   - **Multi-holding ETFs** — a second **Held: N** indicator counts the sector / index / thematic / leveraged-index ETFs that hold the active stock as a top holding (click for the list). When the active symbol *is* one of those ETFs, the indicator turns blue with a high-confidence sector/strategy + leverage label (e.g. `ETF: Tech`, `ETF: 3X`), and hovering lists its current constituents. Holdings are sourced from [stockanalysis.com](https://stockanalysis.com); swap-based leveraged/inverse funds have their constituents recovered from the swap descriptions (via SEC name→ticker matching), falling back to a leverage-only badge when they can't be resolved.
 - **Link indicator** — a small **↗** in a narrow gutter on the left marks every row that double-click will actually open, in both the news list and Historical Lookup. Rows without one (the historical banner, error notices, a scraped item whose link was missing) are text-only, so you never double-click into nothing. The marker mirrors the URL allowlist exactly, so it can't promise a click the app would then refuse.
@@ -73,6 +73,15 @@ A deep-history ticker charts 100+ quarters, which squeezes the bars you actually
 - **Bars: Adaptive / Fixed** — *adaptive* draws only the quarters that exist, so a thin-history ticker stretches its bars across the panel. *Fixed* always draws the full window, padding the missing older quarters as blank dated slots, so bar width and column count are identical on every ticker and two charts can be read side by side.
 
 A padded slot is deliberately **not** the same thing as a missing quarter: quarters the app knows about but has no data for render `??`, while padding older than the ticker's history is simply blank. The window applies to Historical Lookup charts too — and if the date you looked up is older than the window, the window is extended back to reach it rather than trimming away the quarter you were looking for.
+
+## ETF library
+
+The ETF indicators read two JSON maps from a folder in your Windows user profile: `%LOCALAPPDATA%\TradeScannerShared\etf_library`. [Trade Scanner Client](https://github.com/troyfol/Trade_Scanner_Client), the command-line companion to this app, uses the same folder, so **a refresh in either program updates both**. A running scanner picks up the other program's refresh within about a minute.
+
+- The first time a version with this feature starts, it moves in the newest map it can find: the one already there, an older one beside the app, or the one shipped with it. Files beside the app are left where they are.
+- Only one refresh runs at a time, and whatever a refresh can't fetch is kept from the current library.
+- A custom map path in Settings still works, but a map kept elsewhere isn't shared.
+- Set the `TRADE_SCANNER_ETF_DIR` environment variable to keep the library in another folder. Both programs honor it.
 
 ## Market-cap tiers
 

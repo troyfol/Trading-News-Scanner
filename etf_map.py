@@ -17,14 +17,13 @@ Path resolution at runtime:
 
 1. If the user set a custom path via Settings (passed in as
    ``custom_path``), use that.
-2. Else use ``next_to_exe / "single_stock_etfs.json"``.
-3. If that file doesn't exist yet, fall back to the read-only baseline
-   shipped inside the exe at ``_MEIPASS / "single_stock_etfs.json"``
-   (or alongside the .py file when running from source).
+2. Else use the shared ETF library (see ``etf_library``), which Morning
+   Scanner and Trade Scanner Client both read and refresh.
+3. If that file can't be read, fall back to the read-only baseline
+   shipped with the program.
 
-The bundled baseline is also copied out to the writable location on
-first launch when it doesn't exist there yet, so subsequent ``Refresh``
-runs have something to overwrite.
+On start the newest of the shared file, an older file beside the program,
+and the shipped baseline ends up in the library.
 
 Atomic writes use temp-file + ``os.replace`` so a crash mid-write can't
 leave a half-truncated JSON on disk.
@@ -42,10 +41,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+try:                        # inside Trade Scanner Client's package
+    from . import etf_library
+except ImportError:         # beside Morning Scanner's script
+    import etf_library
+
 logger = logging.getLogger(__name__)
 
-# Match the BASE_DIR pattern in scan_sec.py — writable location is next
-# to the running exe (or next to the .py file in dev).
+# _RUNTIME_DIR: beside the running program. Maps lived there before the
+# shared library, and still do where the shared folder can't be created.
 if getattr(sys, "frozen", False):
     _RUNTIME_DIR = Path(sys.executable).parent
     _BUNDLED_DIR = Path(getattr(sys, "_MEIPASS", _RUNTIME_DIR))
@@ -54,7 +58,7 @@ else:
     _BUNDLED_DIR = _RUNTIME_DIR
 
 DEFAULT_FILE_NAME = "single_stock_etfs.json"
-DEFAULT_WRITABLE_PATH = _RUNTIME_DIR / DEFAULT_FILE_NAME
+DEFAULT_WRITABLE_PATH = etf_library.default_path(DEFAULT_FILE_NAME, _RUNTIME_DIR)
 BUNDLED_BASELINE_PATH = _BUNDLED_DIR / DEFAULT_FILE_NAME
 
 # One spelling for class shares everywhere: "BRK-B", which is what Finviz,
@@ -109,6 +113,7 @@ class EtfMap:
         self._forward: dict[str, list[dict]] = {}
         # Reverse: {ETF_TICKER: {underlying, issuer, mult}}
         self._reverse: dict[str, dict] = {}
+        self._loaded_mtime: Optional[int] = None
         self._seed_writable_from_bundle()
         self.reload()
 
@@ -135,6 +140,7 @@ class EtfMap:
     def reload(self) -> None:
         """Re-read the JSON from disk and rebuild both indexes."""
         with self._lock:
+            self._loaded_mtime = self._mtime()
             data = self._read_json(self._path)
             if data is None and self._path != BUNDLED_BASELINE_PATH:
                 # Custom path doesn't exist or is unreadable — warn so
@@ -149,6 +155,22 @@ class EtfMap:
                 )
                 data = self._read_json(BUNDLED_BASELINE_PATH)
             self._apply(data or {})
+
+    def _mtime(self) -> Optional[int]:
+        try:
+            return self._path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def reload_if_changed(self) -> bool:
+        """Pick up a refresh made by the other program. Cheap enough to
+        call every minute; True when there was something new."""
+        with self._lock:
+            now = self._mtime()
+            if now is None or now == self._loaded_mtime:
+                return False
+            self.reload()
+            return True
 
     def get_etfs_for(self, symbol: str) -> list[dict]:
         """Return ETFs that track ``symbol``, sorted by abs(mult) desc.
@@ -241,6 +263,7 @@ class EtfMap:
             else:
                 self._backup_existing(self._path)
             self._write_atomic(self._path, payload)
+            self._loaded_mtime = self._mtime()
             self._apply(payload)
 
     # ---- internals --------------------------------------------------------
@@ -256,21 +279,12 @@ class EtfMap:
             pass
 
     def _seed_writable_from_bundle(self) -> None:
-        """First-launch copy: if the writable JSON doesn't exist but the
-        bundled baseline does, copy it out so refresh has something to
-        update later. Failures are silent — the bundled file is still
-        usable read-only via the reload() fallback."""
-        try:
-            if (
-                self._path == DEFAULT_WRITABLE_PATH
-                and not self._path.exists()
-                and BUNDLED_BASELINE_PATH.exists()
-                and BUNDLED_BASELINE_PATH != self._path
-            ):
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(BUNDLED_BASELINE_PATH, self._path)
-        except OSError:
-            pass
+        """Make sure the library holds the newest map this program knows
+        of: its own older file beside the program, or the shipped baseline.
+        Failures are silent; the baseline still works read-only."""
+        if self._path == DEFAULT_WRITABLE_PATH:
+            etf_library.adopt_newest(self._path, (
+                _RUNTIME_DIR / DEFAULT_FILE_NAME, BUNDLED_BASELINE_PATH))
 
     @staticmethod
     def _read_json(path: Path) -> Optional[dict]:

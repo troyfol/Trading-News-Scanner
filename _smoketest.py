@@ -31,6 +31,11 @@ import traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+# The ETF maps live in a folder shared with another program. Point it at a
+# throwaway one BEFORE anything is imported, or these tests would write into
+# the user's real library.
+os.environ["TRADE_SCANNER_ETF_DIR"] = tempfile.mkdtemp(prefix="tns_test_etf_")
 sys.path.insert(0, str(HERE))
 
 # Quiet the noisy bg/RSS logging during tests — we don't need it.
@@ -4076,7 +4081,101 @@ def test_dialogs_fit_the_screen_and_save_is_all_or_nothing():
     print("dialogs OK")
 
 
+def test_shared_etf_library():
+    """v2.6.1: TNS and Trade Scanner Client share one ETF library. An update
+    made by either shows up in the other, the newest map wins when they first
+    meet, and two refreshes can't run at once."""
+    _hr("shared ETF library")
+    import json
+    import etf_holdings as eh
+    import etf_library as el
+    import etf_map as em
+    import etf_scraper as es
+    import scan_sec as mod
+    shared = el.library_dir()
+    assert shared == Path(os.environ["TRADE_SCANNER_ETF_DIR"])
+    assert em.DEFAULT_WRITABLE_PATH.parent == shared
+    assert eh.DEFAULT_WRITABLE_PATH.parent == shared
+
+    def m(date, etf="TSLL"):
+        return {"refreshed_at": date, "underlyings": {
+            "TSLA": [{"ticker": etf, "issuer": "Direxion", "mult": 2.0}]}}
+    td = Path(tempfile.mkdtemp(prefix="tns_test_"))
+    lib, own, shipped = td / "lib.json", td / "own.json", td / "ship.json"
+
+    def put(p, obj):
+        p.write_text(obj if isinstance(obj, str) else json.dumps(obj), "utf-8")
+    # newest wins; an older one never replaces it; damage heals
+    put(own, m("2026-09-06", "OWN")); put(shipped, m("2026-05-01", "SHIP"))
+    assert el.adopt_newest(lib, (own, shipped)) and "OWN" in lib.read_text()
+    put(lib, m("2026-12-01", "LIB"))
+    assert not el.adopt_newest(lib, (own, shipped)) and "LIB" in lib.read_text()
+    put(lib, "{broken")
+    assert el.adopt_newest(lib, (own, shipped)) and "OWN" in lib.read_text()
+
+    with _offline_app() as app:
+        assert app.etf_map.path == em.DEFAULT_WRITABLE_PATH
+        app.current_symbol = "ZZZT"
+        app._update_etf_label("ZZZT")
+        assert app.lbl_etf["text"] == "ETF: NO"
+        app._pick_up_etf_update()
+        # "the other program" refreshes the library
+        other, other_h = em.EtfMap(), eh.EtfHoldings()
+        fwd = other.snapshot_forward()
+        fwd["ZZZT"] = [{"ticker": "ZZZU", "issuer": "Direxion", "mult": 2.0}]
+        other.replace(fwd, issuers_scraped=["Direxion"], errors=[])
+        prof = other_h.snapshot_profiles()
+        prof["ZFND"] = {"holdings": [{"ticker": "ZZZT", "weight": 9},
+                                     {"ticker": "AAPL", "weight": 5}]}
+        other_h.replace(prof)
+        app._pick_up_etf_update()
+        assert app.lbl_etf["text"] == "ETF: YES", (
+            "the other program's refresh didn't reach the screen")
+        assert app.lbl_etf_hold["text"] == "Held: 1"
+        assert not app.etf_map.reload_if_changed(), "re-reads an unchanged file"
+
+        # The reverse: what TNS can't fetch must come from the CURRENT file,
+        # not from what it loaded at start.
+        fwd = other.snapshot_forward()
+        fwd["LATE"] = [{"ticker": "LATU", "issuer": "Tradr", "mult": 2.0}]
+        other.replace(fwd, issuers_scraped=["Tradr"], errors=[])
+        names = ("scrape_direxion", "scrape_graniteshares", "scrape_trex",
+                 "scrape_tradr", "scrape_defiance", "scrape_etf_holdings")
+        saved = {n: getattr(es, n) for n in names}
+
+        def down(*a, **k):
+            raise RuntimeError("HTTP 403")
+        try:
+            for n in names:
+                setattr(es, n, down)
+            # Direxion answers (with as many rows as the partial-result guard
+            # wants); everything else is down.
+            es.scrape_direxion = lambda s, p: [
+                {"underlying": "ZZZT", "ticker": "ZZ" + a + b, "mult": 2.0}
+                for a in "ABCDEFGHIJ" for b in "ABCDEFGHIJ"]
+            es.scrape_etf_holdings = lambda p, existing_profiles=None, **k: (
+                existing_profiles, [es.HOLDINGS_TOTAL_FAILURE + ": 0/1"])
+            before = app.etf_holdings.health()["refreshed_at"]
+            res = es.refresh_library(app.etf_map, app.etf_holdings, lambda s: None)
+            with el.refresh_lock():     # one at a time, across programs
+                try:
+                    es.refresh_library(app.etf_map, app.etf_holdings, lambda s: None)
+                    raise AssertionError("two refreshes ran at once")
+                except mod.LibraryBusy:
+                    pass
+        finally:
+            for n, v in saved.items():
+                setattr(es, n, v)
+        assert res["single_stock_etfs"]["fetched"] is True
+        assert app.etf_map.get_etfs_for("LATE"), (
+            "refreshing in TNS threw away the other program's update")
+        assert res["fund_holdings"]["fetched"] is False
+        assert res["fund_holdings"]["refreshed_at"] == before
+    print("shared ETF library OK")
+
+
 V260_TESTS = [
+    test_shared_etf_library,
     test_historical_lookup_shows_every_filing,
     test_total_etf_failure_keeps_the_old_date,
     test_nonfinite_and_impossible_values_never_render,

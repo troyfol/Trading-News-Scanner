@@ -43,6 +43,10 @@ from urllib.parse import urlparse
 import requests
 from bs4 import BeautifulSoup
 
+try:                        # inside Trade Scanner Client's package
+    from . import etf_library
+except ImportError:         # beside Morning Scanner's script
+    import etf_library
 
 REQUEST_TIMEOUT = 15  # seconds
 # Hard cap on response body size for any single scraped page. Issuer
@@ -1061,7 +1065,10 @@ def fetch_stockanalysis_holdings(
     """
     # Lazy import to avoid a hard import cycle and keep this module usable
     # standalone; etf_holdings imports nothing from here.
-    from etf_holdings import derive_sector_label
+    try:
+        from .etf_holdings import derive_sector_label
+    except ImportError:
+        from etf_holdings import derive_sector_label
 
     # Lowercase the path segment: /etf/SPY/... 301-redirects to /etf/spy/...,
     # so uppercasing would spend a round-trip per ETF on the redirect.
@@ -1249,3 +1256,64 @@ def scrape_etf_holdings(
         extra = len(errors) - _HOLDINGS_MAX_STORED_ERRORS
         errors = errors[:_HOLDINGS_MAX_STORED_ERRORS] + [f"(+{extra} more)"]
     return profiles, errors
+
+
+# =============================================================================
+# THE WHOLE REFRESH, as both programs run it
+# =============================================================================
+
+def refresh_library(single, holdings, progress_cb: ProgressCb, *,
+                    name_resolver=None,
+                    existing_forward: "dict | None" = None) -> dict:
+    """Refresh both maps and save them. Takes about two minutes.
+
+    ``single`` / ``holdings`` are the caller's EtfMap and EtfHoldings. They are
+    re-read first: the other program may have refreshed since they were loaded,
+    and whatever can't be fetched now is kept from the file, so it must be the
+    current one. ``existing_forward`` overrides that for the single-stock map
+    (used when it is being saved to a new place).
+
+    Holds the library's lock throughout; raises LibraryBusy if another refresh
+    is running. One half failing doesn't stop the other. Returns, for each
+    half, ``{"fetched": bool, "total": n, "errors": [...], "refreshed_at"}``.
+    """
+    with etf_library.refresh_lock():
+        out = {}
+        try:
+            if existing_forward is None:
+                single.reload()
+                existing_forward = single.snapshot_forward()
+            forward, scraped, errors = scrape_all(
+                progress_cb, existing_forward=existing_forward)
+            single.replace(forward, issuers_scraped=scraped, errors=errors)
+            fetched = bool(scraped)
+        except Exception as exc:  # noqa: BLE001
+            fetched, errors = False, [f"{type(exc).__name__}: {exc}"]
+            _log(progress_cb, f"ERROR: {exc!r}")
+        _log(progress_cb, "Single-stock ETF map saved." if fetched else
+             "NOTHING was fetched for the single-stock ETF map. It is "
+             "unchanged and keeps its previous refresh date.")
+        h = single.health()
+        out["single_stock_etfs"] = {
+            "fetched": fetched, "total": h["total_etfs"],
+            "errors": errors, "refreshed_at": h["refreshed_at"]}
+
+        _log(progress_cb, "=== Multi-holding ETF holdings ===")
+        try:
+            holdings.reload()
+            profiles, errors = scrape_etf_holdings(
+                progress_cb, existing_profiles=holdings.snapshot_profiles(),
+                name_resolver=name_resolver)
+            fetched = not (errors and errors[0].startswith(HOLDINGS_TOTAL_FAILURE))
+            holdings.replace(profiles, source="stockanalysis.com", errors=errors,
+                             nothing_fetched=not fetched)
+        except Exception as exc:  # noqa: BLE001
+            fetched, errors = False, [f"{type(exc).__name__}: {exc}"]
+            _log(progress_cb, f"HOLDINGS ERROR: {exc!r}")
+        _log(progress_cb, "ETF holdings saved." if fetched else
+             "Holdings unchanged; previous refresh date kept.")
+        h = holdings.health()
+        out["fund_holdings"] = {
+            "fetched": fetched, "total": h["total_etfs"],
+            "errors": errors, "refreshed_at": h["refreshed_at"]}
+        return out

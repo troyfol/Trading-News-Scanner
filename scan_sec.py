@@ -6,7 +6,7 @@
 # running build can be identified without checking file dates, and baked into
 # the exe's file-version resource via TNS.spec / version_info.txt. Keep it in
 # step with the git tag (vX.Y.Z).
-__version__ = "2.6.0"
+__version__ = "2.6.1"
 
 import sys
 import os
@@ -182,6 +182,7 @@ SETTINGS_FILE = BASE_DIR / "scanner_settings.json"
 from etf_map import (EtfMap, format_mult, norm_symbol,
                      DEFAULT_WRITABLE_PATH as ETF_MAP_DEFAULT_PATH)
 from etf_holdings import EtfHoldings
+from etf_library import LibraryBusy
 
 # SEC fair-access guidance asks for a real declared sample contact in
 # the User-Agent. Read it from the MS_SEC_CONTACT env var when set;
@@ -4723,7 +4724,7 @@ class ScannerApp(tk.Tk):
         )
         tk.Label(
             wrap,
-            text=f"  blank = use default ({ETF_MAP_DEFAULT_PATH.name} next to exe). "
+            text="  blank = the ETF library shared with Trade Scanner Client. "
                  f"Currently: {effective_path}",
             font=small, bg=c["BG"], fg=c["CREDIT"],
         ).grid(row=18, column=0, columnspan=4, sticky="w", padx=(12, 0))
@@ -6036,12 +6037,24 @@ class ScannerApp(tk.Tk):
         except (RuntimeError, tk.TclError):
             pass
 
+    def _pick_up_etf_update(self):
+        """Show a refresh that Trade Scanner Client made to the shared ETF
+        library, without a restart. Runs on the minute timer."""
+        changed = [m.reload_if_changed()
+                   for m in (self.etf_map, self.etf_holdings) if m is not None]
+        if any(changed):
+            self._update_etf_label(self.current_symbol)
+
     def _poll_parquet_freshness(self):
         """Periodic check: if the earnings parquet on disk has a newer
         mtime than the copy we loaded, reload it on a daemon thread so the
         always-on-top app picks up earnings_pipeline refreshes without a
         restart. The existing cache stays visible until the new DataFrame
         is ready (no blanking). Reschedules itself every poll interval."""
+        try:
+            self._pick_up_etf_update()
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("ETF library check failed: %s", type(exc).__name__)
         try:
             path = self.earnings_db_path
             cache = getattr(self, "_earnings_db_full_cache",
@@ -11091,95 +11104,34 @@ class ScannerApp(tk.Tk):
 
         def worker():
             try:
-                from etf_scraper import scrape_all
-                # Pass the existing forward map so an issuer whose
-                # scrape fails (404, layout change, etc.) preserves
-                # its prior entries instead of being silently dropped.
-                existing = {}
-                try:
-                    if self.etf_map is not None:
-                        # Public, lock-guarded snapshot instead of reaching
-                        # into the private _forward.
-                        existing = self.etf_map.snapshot_forward()
-                except Exception:  # noqa: BLE001
-                    existing = {}
-                forward, scraped, errors = scrape_all(
-                    progress_cb, existing_forward=existing,
-                )
-            except Exception as exc:  # noqa: BLE001
-                progress_cb(f"FATAL: {exc!r}")
-
-                def _enable_close():
-                    try:
-                        btn_close.config(state="normal")
-                    except tk.TclError:
-                        pass
-                self._marshal(_enable_close)
-                return
-            # Apply: write JSON via EtfMap.replace, swap the path first
-            # if it changed, then refresh the indicator.
-            try:
+                from etf_scraper import refresh_library
+                # Saving to a new custom file: start it from the map in use,
+                # so an issuer that can't be reached isn't missing from it.
+                existing = None
                 if self.etf_map is None:
                     self.etf_map = EtfMap(path=target_path)
-                else:
+                elif self.etf_map.path != target_path:
+                    if not target_path.exists():
+                        existing = self.etf_map.snapshot_forward()
                     self.etf_map.set_path(target_path)
-                self.etf_map.replace(
-                    forward,
-                    issuers_scraped=scraped,
-                    errors=errors,
-                )
                 self.etf_map_custom_path = (
                     str(target_path) if target_path != ETF_MAP_DEFAULT_PATH else ""
                 )
-                progress_cb(
-                    "Saved. Indicator updated." if scraped else
-                    "NOTHING was fetched. The map is unchanged and keeps its "
-                    "previous refresh date; the errors are under Health.")
-            except Exception as exc:  # noqa: BLE001
-                progress_cb(f"SAVE ERROR: {exc!r}")
-            # --- Multi-holding ETF holdings (stockanalysis.com) ---
-            # Runs after the single-stock map on the SAME worker thread so
-            # one Refresh updates both. Always written to the holdings map's
-            # own default path (independent of the single-stock custom path).
-            try:
-                from etf_scraper import (scrape_etf_holdings,
-                                         HOLDINGS_TOTAL_FAILURE)
-                progress_cb("")
-                progress_cb("=== Multi-holding ETF holdings ===")
-                existing_profiles = {}
-                try:
-                    if self.etf_holdings is not None:
-                        existing_profiles = self.etf_holdings.snapshot_profiles()
-                except Exception:  # noqa: BLE001
-                    existing_profiles = {}
-                # Pass the SEC name->ticker resolver so swap-based funds
-                # (SPCL and the leveraged/inverse families) recover real
-                # constituents from their swap descriptions.
-                _resolver = None
-                try:
-                    _resolver = self.fetcher.cik_resolver.resolve_name_to_ticker
-                except AttributeError:
-                    _resolver = None
-                profiles, h_errors = scrape_etf_holdings(
-                    progress_cb, existing_profiles=existing_profiles,
-                    name_resolver=_resolver,
-                )
                 if self.etf_holdings is None:
                     self.etf_holdings = EtfHoldings()
-                nothing = bool(h_errors) and h_errors[0].startswith(
-                    HOLDINGS_TOTAL_FAILURE)
-                self.etf_holdings.replace(
-                    profiles, source="stockanalysis.com", errors=h_errors,
-                    nothing_fetched=nothing,
-                )
-                progress_cb(
-                    "Holdings unchanged; previous refresh date kept."
-                    if nothing else
-                    f"Holdings saved ({len(profiles)} ETFs, "
-                    f"{len(h_errors)} error(s)).")
+                # The SEC name->ticker resolver lets swap-based funds (SPCL,
+                # the leveraged / inverse families) recover real constituents
+                # from their swap descriptions.
+                refresh_library(
+                    self.etf_map, self.etf_holdings, progress_cb,
+                    name_resolver=self.fetcher.cik_resolver.resolve_name_to_ticker,
+                    existing_forward=existing)
+                progress_cb("Done. Errors, if any, are listed under Health.")
+            except LibraryBusy as exc:
+                progress_cb(f"Not refreshed: {exc}. It will show up here by "
+                            "itself when that one is done.")
             except Exception as exc:  # noqa: BLE001
-                progress_cb(f"HOLDINGS ERROR: {exc!r}")
-            # Repaint the indicator under the new map.
+                progress_cb(f"FATAL: {exc!r}")
             # Posted to the app, not to ``win``: the window may have been
             # closed during the minutes this takes, and then neither the
             # indicator nor anything else was updated.

@@ -93,7 +93,7 @@ hiddenimports = (
      # New ETF-map modules. The scraper module is imported lazily from
      # inside the Refresh dialog so PyInstaller's static analysis can
      # miss it; list all three explicitly to be safe.
-     'etf_map', 'etf_scraper', 'etf_holdings']
+     'etf_map', 'etf_scraper', 'etf_holdings', 'etf_library']
     + collect_submodules('comtypes')
     + collect_submodules('feedparser')
     + collect_submodules('pyarrow')
