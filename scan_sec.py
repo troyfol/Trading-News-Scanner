@@ -179,7 +179,8 @@ SETTINGS_FILE = BASE_DIR / "scanner_settings.json"
 # Single-stock ETF map — JSON ships in the bundle and is also writable
 # alongside the exe (same pattern as the other caches above). Custom
 # path can be set via Settings → ETF Map.
-from etf_map import EtfMap, format_mult, DEFAULT_WRITABLE_PATH as ETF_MAP_DEFAULT_PATH
+from etf_map import (EtfMap, format_mult, norm_symbol,
+                     DEFAULT_WRITABLE_PATH as ETF_MAP_DEFAULT_PATH)
 from etf_holdings import EtfHoldings
 
 # SEC fair-access guidance asks for a real declared sample contact in
@@ -2181,7 +2182,10 @@ class DataFetcher:
             try:
                 title_text = soup.find("title").get_text(strip=True)
                 if "-" in title_text:
-                    parts = title_text.split("-", 1)[1]
+                    # " - " first: "BRK-B - Berkshire ..." split on the
+                    # bare hyphen named the company "B - Berkshire".
+                    sep = " - " if " - " in title_text else "-"
+                    parts = title_text.split(sep, 1)[1]
                     name_clean = parts.split("Stock")[0].strip()
                     meta["name"] = name_clean[:_FINVIZ_NAME_MAX]
             except (AttributeError, TypeError):
@@ -2280,6 +2284,43 @@ class DataFetcher:
 # WINDOW WATCHERS — one per trading-platform modality.
 # All watchers expose the same interface: .get_info() -> (symbol, name|None)
 # ==============================================================================
+# A ticker as a platform writes it: 1-5 letters, optionally a share class
+# ("BRK.B", "BF/B"). Watchers return it in norm_symbol()'s spelling.
+_TICKER_PAT = r"[A-Z]{1,5}(?:[./\-][A-Z]{1,2})?"
+# pywin32 raises its own error type, which is NOT an OSError. A window that
+# closes mid-scan raises it, and uncaught it ended the whole scan.
+_WIN_ERRORS = (OSError, win32gui.error)
+
+
+def _window_exe_name(hwnd):
+    """Lower-case exe name ("tradingview.exe") of the process that owns
+    ``hwnd``, or "" when it can't be read (elevated process, closed
+    window)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        pid = wintypes.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(
+            wintypes.HWND(hwnd), ctypes.byref(pid))
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = wintypes.HANDLE
+        # PROCESS_QUERY_LIMITED_INFORMATION: the least that answers this.
+        h = k32.OpenProcess(0x1000, False, pid.value) if pid.value else None
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            if not k32.QueryFullProcessImageNameW(
+                    wintypes.HANDLE(h), 0, buf, ctypes.byref(size)):
+                return ""
+            return os.path.basename(buf.value).lower()
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(h))
+    except Exception:
+        return ""
+
+
 class TSWindowWatcher:
     """TradeStation desktop. Finds the 'MARKET DEPTH' / 'MATRIX' child
     window under any top-level 'TradeStation' window and parses the
@@ -2291,8 +2332,11 @@ class TSWindowWatcher:
     def _clean_symbol(self, token):
         s = re.sub(r"\(.*?\)", "", token)
         s = re.sub(r"\[.*?\]", "", s)
-        s = re.sub(r"[^A-Z]", "", s)
-        return s.strip()
+        # Keep a share class. Dropping the dot turned BRK.B into BRKB,
+        # which Finviz doesn't know.
+        m = re.fullmatch(_TICKER_PAT,
+                         re.sub(r"[^A-Z./\-]", "", s).strip("./-"))
+        return norm_symbol(m.group(0) if m else re.sub(r"[^A-Z]", "", s))
 
     def _parse_depth_title(self, title):
         upper = title.upper().replace("–", "-").replace("—", "-")
@@ -2310,9 +2354,9 @@ class TSWindowWatcher:
             # at the source future-proofs against any later URL/path sink.
             found_name = re.sub(r"[\x00-\x1f\x7f]", "", parts[2].strip())[:64]
         if not found_sym:
-            m = re.search(r"([A-Z]+(?:\([A-Z]+\))?)\s*\[", upper)
+            m = re.search(r"([A-Z]+(?:[./\-][A-Z]{1,2})?(?:\([A-Z]+\))?)\s*\[", upper)
             if m: found_sym = self._clean_symbol(m.group(1))
-        if found_sym and 1 <= len(found_sym) <= 5:
+        if found_sym and re.fullmatch(_TICKER_PAT, found_sym):
             return found_sym, found_name
         return None, None
 
@@ -2322,7 +2366,8 @@ class TSWindowWatcher:
         def child_enum_handler(hwnd, ctx):
             nonlocal found_symbol, found_name
             if found_symbol: return 0
-            title = win32gui.GetWindowText(hwnd)
+            try: title = win32gui.GetWindowText(hwnd)
+            except _WIN_ERRORS: return 1    # closed mid-scan; keep looking
             if any(m in title.upper() for m in self.DEPTH_MARKERS):
                 sym, name = self._parse_depth_title(title)
                 if sym:
@@ -2331,13 +2376,13 @@ class TSWindowWatcher:
             return 1
         def top_enum_handler(hwnd, ctx):
             if found_symbol: return
-            if win32gui.IsWindowVisible(hwnd):
-                title = win32gui.GetWindowText(hwnd)
-                if "TradeStation" in title:
-                    try: win32gui.EnumChildWindows(hwnd, child_enum_handler, None)
-                    except OSError: pass
+            try:
+                if (win32gui.IsWindowVisible(hwnd)
+                        and "TradeStation" in win32gui.GetWindowText(hwnd)):
+                    win32gui.EnumChildWindows(hwnd, child_enum_handler, None)
+            except _WIN_ERRORS: pass
         try: win32gui.EnumWindows(top_enum_handler, None)
-        except OSError: pass
+        except _WIN_ERRORS: pass
         return found_symbol, found_name
 
 
@@ -2352,7 +2397,8 @@ class TitanWindowWatcher:
     as a deterministic fallback so behavior is a strict superset of
     the prior implementation."""
 
-    _CHART_RE = re.compile(r"^Chart\s+([A-Z]{1,5})\s+\w+", re.IGNORECASE)
+    _CHART_RE = re.compile(r"^Chart\s+(" + _TICKER_PAT + r")\s+\w+",
+                           re.IGNORECASE)
     _IMAGE_CONTROL_TYPE = 50006
     _BUTTON_CONTROL_TYPE = 50000
     # Hard caps on tree-walker traversal so a pathological TITAN layout
@@ -2459,7 +2505,7 @@ class TitanWindowWatcher:
                     return None
                 m = self._CHART_RE.match(name)
                 if m:
-                    return (m.group(1).upper(), None)
+                    return (norm_symbol(m.group(1)), None)
                 return None
 
             hit = self._walk_for_match(self._image_walker, titan, chart_pred)
@@ -2475,8 +2521,8 @@ class TitanWindowWatcher:
                     return None
                 if "items-center justify" in cls:
                     parts = name.split()
-                    if parts and 1 <= len(parts[0]) <= 5 and parts[0].isalpha():
-                        return (parts[0].upper(), None)
+                    if parts and re.fullmatch(_TICKER_PAT, parts[0].upper()):
+                        return (norm_symbol(parts[0]), None)
                 return None
 
             hit = self._walk_for_match(self._button_walker, titan, button_pred)
@@ -2496,7 +2542,7 @@ class TitanWindowWatcher:
                     name = elem.CurrentName or ""
                     m = self._CHART_RE.match(name)
                     if m:
-                        return m.group(1).upper(), None
+                        return norm_symbol(m.group(1)), None
             except Exception:
                 pass
             try:
@@ -2510,8 +2556,8 @@ class TitanWindowWatcher:
                     cls = elem.CurrentClassName or ""
                     if "items-center justify" in cls:
                         parts = name.split()
-                        if parts and 1 <= len(parts[0]) <= 5 and parts[0].isalpha():
-                            return parts[0].upper(), None
+                        if parts and re.fullmatch(_TICKER_PAT, parts[0].upper()):
+                            return norm_symbol(parts[0]), None
             except Exception:
                 pass
         except Exception:
@@ -2523,35 +2569,45 @@ class TVWindowWatcher:
     """TradingView Desktop (Chrome/Electron). Title format:
       '{SYMBOL} ▲ {price} {change%} / {panel} {timeframe}'
     e.g. 'VYGR ▲ 5.00 +21.65% / Middle 1D'.
-    Matches the first 1-5 letter token followed by a triangle or digit."""
+    Matches the first ticker-shaped token followed by a triangle or digit.
 
-    _TV_RE = re.compile(r"^([A-Z]{1,5})\s+[\u25B2\u25BC\d]")
+    The window class is shared by every Chromium app (Chrome, Edge, VS
+    Code, Slack), so a browser tab called "NFL 2026 schedule" used to be
+    read as the ticker NFL. TradingView.exe's own window is now preferred.
+    Any other Chromium window counts only with the price triangle in its
+    title, which is how TradingView looks when run in a browser."""
+
+    _TV_RE = re.compile(r"^(" + _TICKER_PAT + r")\s+([\u25B2\u25BC]|\d)")
+    _TV_EXE = "tradingview.exe"
 
     def __init__(self):
         pass
 
     def get_info(self):
-        found_symbol = None
+        desktop = browser = None
         def enum_handler(hwnd, ctx):
-            nonlocal found_symbol
-            if found_symbol:
+            nonlocal desktop, browser
+            if desktop:
                 return
-            if win32gui.IsWindowVisible(hwnd):
-                try:
-                    cls = win32gui.GetClassName(hwnd)
-                except OSError:
+            try:
+                if (not win32gui.IsWindowVisible(hwnd)
+                        or win32gui.GetClassName(hwnd) != "Chrome_WidgetWin_1"):
                     return
-                if cls != "Chrome_WidgetWin_1":
-                    return
-                title = win32gui.GetWindowText(hwnd)
-                m = self._TV_RE.match(title)
-                if m:
-                    found_symbol = m.group(1)
+                m = self._TV_RE.match(win32gui.GetWindowText(hwnd))
+            except _WIN_ERRORS:
+                return      # closed mid-scan; keep looking
+            if not m:
+                return
+            if _window_exe_name(hwnd) == self._TV_EXE:
+                desktop = m.group(1)
+            elif not browser and not m.group(2).isdigit():
+                browser = m.group(1)
         try:
             win32gui.EnumWindows(enum_handler, None)
-        except OSError:
+        except _WIN_ERRORS:
             pass
-        return found_symbol, None
+        sym = desktop or browser
+        return (norm_symbol(sym) if sym else None), None
 
 
 WATCH_MODES = ("TS", "TITAN", "TV")
@@ -2754,6 +2810,9 @@ def _compile_ticker_pattern(symbol_upper):
     cache is up to 500 items and we previously rebuilt this regex on
     every symbol change — now it's a one-shot per (ticker) lookup."""
     esc = re.escape(symbol_upper)
+    share_class = re.fullmatch(r"([A-Z]{1,5})-([A-Z]{1,2})", symbol_upper)
+    if share_class:     # headlines write BRK.B, BRK/B or BRK-B
+        esc = r"%s[.\-/]%s" % share_class.groups()
     return re.compile(
         rf"(?:(?:\$|[A-Z]{{2,6}}:\s*|\([A-Z]{{2,6}}:\s*|\(){esc}\b)"
         rf"|(?:(?<![A-Za-z0-9]){esc}(?![A-Za-z0-9]))"
@@ -2835,7 +2894,7 @@ class HistoricalLookup:
         start = (d - timedelta(days=days_before)).strftime("%Y-%m-%d")
         end = (d + timedelta(days=days_after)).strftime("%Y-%m-%d")
         params = {
-            "ticker": ticker.upper().strip(),
+            "ticker": ticker.upper().strip().replace("-", "."),
             "published_utc.gte": start,
             "published_utc.lte": end,
             "limit": 1000,
@@ -2869,7 +2928,7 @@ class HistoricalLookup:
             return [], "bad_json"
         raw = payload.get("results", []) or []
         results = []
-        tk_upper = ticker.upper().strip()
+        tk_upper = ticker.upper().strip().replace("-", ".")
         for art in raw:
             tickers_arr = art.get("tickers") or []
             if max_tickers and len(tickers_arr) > max_tickers:
@@ -3822,6 +3881,7 @@ class ScannerApp(tk.Tk):
         # update_full_data (last good values) and _live_tick. Created here,
         # before apply_theme / apply_search run their first repaints.
         self._data_symbol = None
+        self._no_symbol_since = None    # when the watcher last lost sight
         self._current_fv_items = []
         self._current_shelf = None
         self._current_sec_recent = None
@@ -5038,12 +5098,18 @@ class ScannerApp(tk.Tk):
         for code, (lbl, f, box) in self.status_widgets.items():
             lbl.config(font=small_bold); box.config(font=tiny)
 
+    _NO_SYMBOL_WARN_SEC = 5.0
+
     def watch_loop(self):
         # Never blocks — just reads the latest snapshot published by
         # the worker thread.
         sym, win_name = (None, None)
         if self.watch_thread is not None:
             sym, win_name = self.watch_thread.get_latest()
+        if sym:
+            self._no_symbol_since = None
+        elif self._no_symbol_since is None:
+            self._no_symbol_since = time.monotonic()
         if (sym and sym != self.current_symbol):
             if self.debounce_timer:
                 # Guard after_cancel on a possibly-stale id (mirrors
@@ -5120,6 +5186,13 @@ class ScannerApp(tk.Tk):
                 stalled = bool(self.watch_thread.is_stalled())
             except Exception:
                 stalled = False
+        # Same warning when the platform shows no readable ticker (window
+        # closed, or a symbol type we can't parse): the name on screen is
+        # then the LAST ticker seen, not necessarily the one being charted.
+        if (self.current_symbol and self._no_symbol_since is not None
+                and time.monotonic() - self._no_symbol_since
+                >= self._NO_SYMBOL_WARN_SEC):
+            stalled = True
         stall_bg = c["STATUS_STALL"] if stalled else c["BG"]
         stall_key = (theme, stall_bg)
         if last.get("WATCH_STALL") != stall_key:

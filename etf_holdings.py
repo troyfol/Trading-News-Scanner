@@ -38,6 +38,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from etf_map import norm_symbol
+
 logger = logging.getLogger(__name__)
 
 if getattr(sys, "frozen", False):
@@ -188,7 +190,7 @@ class EtfHoldings:
         if not symbol:
             return None
         with self._lock:
-            p = self._profiles.get(symbol.upper().strip())
+            p = self._profiles.get(norm_symbol(symbol))
             if not p:
                 return None
             # Deep-ish copy so callers can't mutate our state.
@@ -200,7 +202,7 @@ class EtfHoldings:
         if not symbol:
             return False
         with self._lock:
-            return symbol.upper().strip() in self._profiles
+            return norm_symbol(symbol) in self._profiles
 
     def get_holders_for(self, symbol: str) -> list[dict]:
         """Return the multi-holding ETFs that hold ``symbol`` (as a top-N
@@ -208,7 +210,7 @@ class EtfHoldings:
         if not symbol:
             return []
         with self._lock:
-            return [dict(r) for r in self._holders.get(symbol.upper().strip(), [])]
+            return [dict(r) for r in self._holders.get(norm_symbol(symbol), [])]
 
     def health(self) -> dict:
         with self._lock:
@@ -330,7 +332,7 @@ class EtfHoldings:
             for h in raw_holdings:
                 if not isinstance(h, dict):
                     continue
-                tk = str(h.get("ticker") or "").upper().strip()
+                tk = norm_symbol(h.get("ticker"))
                 # Skip blank, self-reference, and non-equity rows.
                 if not tk or tk == etf or tk in seen_tk:
                     continue

@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -55,6 +56,24 @@ else:
 DEFAULT_FILE_NAME = "single_stock_etfs.json"
 DEFAULT_WRITABLE_PATH = _RUNTIME_DIR / DEFAULT_FILE_NAME
 BUNDLED_BASELINE_PATH = _BUNDLED_DIR / DEFAULT_FILE_NAME
+
+# One spelling for class shares everywhere: "BRK-B", which is what Finviz,
+# the SEC ticker list and the earnings parquet use. Platforms and the ETF
+# sources write "BRK.B" or "BRK/B", and some glue the class on ("BRKB").
+_CLASS_SHARE_RE = re.compile(r"([A-Z]{1,5})[.\-/]([A-Z]{1,2})")
+_GLUED_CLASS_SHARES = {"BRKA": "BRK-A", "BRKB": "BRK-B",
+                       "BFA": "BF-A", "BFB": "BF-B"}
+
+
+def norm_symbol(symbol) -> str:
+    """Uppercase + one spelling for class shares. Anything that isn't a
+    class share comes back unchanged apart from case and whitespace."""
+    s = str(symbol or "").upper().strip()
+    m = _CLASS_SHARE_RE.fullmatch(s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    return _GLUED_CLASS_SHARES.get(s, s)
+
 
 # See scan_sec._open_exclusive_temp for the full rationale. Kept as a local
 # copy because scan_sec imports THIS module, so importing it back would be
@@ -140,7 +159,7 @@ class EtfMap:
         if not symbol:
             return []
         with self._lock:
-            return list(self._forward.get(symbol.upper().strip(), []))
+            return list(self._forward.get(norm_symbol(symbol), []))
 
     def snapshot_forward(self) -> dict:
         """Return a shallow-per-entry copy of the whole forward map under
@@ -156,7 +175,7 @@ class EtfMap:
         if not symbol:
             return None
         with self._lock:
-            entry = self._reverse.get(symbol.upper().strip())
+            entry = self._reverse.get(norm_symbol(symbol))
             return dict(entry) if entry else None
 
     def health(self) -> dict:
@@ -293,7 +312,7 @@ class EtfMap:
         for raw_und, etfs in (forward or {}).items():
             if not isinstance(raw_und, str):
                 continue
-            und = raw_und.upper().strip()
+            und = norm_symbol(raw_und)
             if not und or not isinstance(etfs, list):
                 continue
             seen: dict[tuple, dict] = {}

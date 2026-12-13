@@ -3649,7 +3649,124 @@ def test_feed_is_newest_first():
     print("feed order OK")
 
 
+def test_class_shares_have_one_spelling():
+    """#7: BRK.B is detected in all three modes, as the spelling Finviz,
+    SEC and the parquet use, and finds its ETFs and headlines."""
+    _hr("class shares")
+    import scan_sec as mod
+    import etf_map as em
+    import etf_holdings as eh
+    ts = mod.TSWindowWatcher()
+    for title, want in (
+            ("Market Depth - BRK.B - BERKSHIRE HATHAWAY INC", "BRK-B"),
+            ("Matrix - BF/B - BROWN FORMAN", "BF-B"),
+            ("Market Depth - BRKB - BERKSHIRE", "BRK-B"),
+            ("Matrix: BRK.B [NYSE]", "BRK-B"),
+            ("Market Depth - AAPL - APPLE INC", "AAPL"),
+            ("Market Depth - AAPL(D) - APPLE INC", "AAPL"),
+            ("Matrix - @ES - E-MINI", "ES"),
+            ("Market Depth - TOOLONGX - NOPE", None)):
+        assert ts._parse_depth_title(title)[0] == want, (
+            title, ts._parse_depth_title(title))
+    for title, want in (("BRK.B \u25b2 480.1 +0.2% / Middle 1D", "BRK.B"),
+                        ("VYGR \u25b2 5.00 +21% / Middle 1D", "VYGR"),
+                        ("ES1! \u25b2 6000", None)):
+        m = mod.TVWindowWatcher._TV_RE.match(title)
+        assert (m.group(1) if m else None) == want, title
+    m = mod.TitanWindowWatcher._CHART_RE.match("Chart BRK.B candle")
+    assert m and m.group(1) == "BRK.B"
+    for raw in ("BRK.B", "brk/b", "BRK-B", "BRKB"):
+        assert em.norm_symbol(raw) == "BRK-B", raw
+    for raw in ("AAPL", "B.0 06.25.26", "BRKR", ""):
+        assert em.norm_symbol(raw) == raw, raw
+    pat = mod._compile_ticker_pattern("BRK-B")
+    assert pat.search("Berkshire (NYSE: BRK.B) reports")
+    assert pat.search("BRK-B rises") and not pat.search("BRKB2 index")
+    td = Path(tempfile.mkdtemp(prefix="tns_test_"))
+    m1 = em.EtfMap(path=td / "m.json")
+    m1.replace({"BRKB": [{"ticker": "BRKU", "issuer": "D", "mult": 2.0}]},
+               issuers_scraped=["D"], errors=[])
+    assert m1.get_etfs_for("BRK-B") and m1.get_etfs_for("BRK.B")
+    assert m1.get_underlying_for("BRKU")["underlying"] == "BRK-B"
+    h1 = eh.EtfHoldings(path=td / "h.json")
+    h1.replace({"XLF": {"mult": None, "holdings": [
+        {"ticker": "BRK.B", "weight": 12}, {"ticker": "JPM", "weight": 10}]}})
+    assert len(h1.get_holders_for("BRK-B")) == 1
+    print("class shares OK")
+
+
+def test_tv_mode_ignores_ordinary_browser_tabs():
+    """#8 + part of #19: TradingView.exe first, other Chromium windows only
+    with a price triangle, and a dying window doesn't end the scan."""
+    _hr("TV mode window selection")
+    import scan_sec as mod
+    wins = {}
+
+    class _Fake:
+        error = mod.win32gui.error
+
+        def EnumWindows(self, cb, ctx):
+            for h in wins:
+                cb(h, ctx)
+
+        def IsWindowVisible(self, h):
+            return True
+
+        def GetClassName(self, h):
+            if wins[h][0] is None:
+                raise self.error(1400, "GetClassName", "Invalid window handle")
+            return "Chrome_WidgetWin_1"
+
+        def GetWindowText(self, h):
+            return wins[h][0]
+    saved = (mod.win32gui, getattr(mod, "_window_exe_name", None))
+    mod.win32gui = _Fake()
+    mod._window_exe_name = lambda h: wins[h][1]
+    tv = "VYGR \u25b2 5.00 +21% / Middle 1D"
+    try:
+        def seen(*rows):
+            wins.clear()
+            wins.update(enumerate(rows))
+            return mod.TVWindowWatcher().get_info()[0]
+        chrome, desk = "chrome.exe", "tradingview.exe"
+        assert seen(("NFL 2026 schedule - Google Chrome", chrome)) is None, (
+            "a browser tab was read as a ticker")
+        assert seen(("NFL 2026 schedule - Google Chrome", chrome),
+                    (tv, desk)) == "VYGR"
+        assert seen(("AAPL \u25b2 227 +1% - Google Chrome", chrome),
+                    (tv, desk)) == "VYGR", "the desktop app must win"
+        assert seen(("AAPL \u25b2 227 +1% - Google Chrome", chrome)) == "AAPL"
+        assert seen(("AAPL 227.52 0.00% / 1D", desk)) == "AAPL"
+        assert seen((None, chrome), (tv, desk)) == "VYGR", (
+            "one closed window aborted the scan")
+    finally:
+        mod.win32gui, mod._window_exe_name = saved
+    print("TV window selection OK")
+
+
+def test_lost_ticker_is_flagged():
+    """#7: when no ticker can be read the old one stays, marked amber."""
+    _hr("unreadable ticker turns the symbol amber")
+    with _offline_app() as app:
+        app.fetcher.submit = lambda *a: (_ for _ in ()).throw(RuntimeError())
+        app.current_symbol = "VYGR"
+        amber = app.colors["STATUS_STALL"]
+        app.watch_loop(); app.status_loop()
+        assert app.lbl_symbol["bg"] != amber, "flagged immediately"
+        app._no_symbol_since -= app._NO_SYMBOL_WARN_SEC + 1
+        app.watch_loop(); app.status_loop()
+        assert app.lbl_symbol["bg"] == amber, (
+            "a ticker that may no longer be on the chart looks current")
+        app.watch_thread.latest = ("VYGR", None)
+        app.watch_loop(); app.status_loop()
+        assert app.lbl_symbol["bg"] != amber, "flag did not clear"
+    print("lost ticker flag OK")
+
+
 V260_TESTS = [
+    test_class_shares_have_one_spelling,
+    test_tv_mode_ignores_ordinary_browser_tabs,
+    test_lost_ticker_is_flagged,
     test_edgar_yoy_uses_the_quarter_only,
     test_edgar_yoy_needs_the_displayed_quarter,
     test_chart_fills_missing_q4_from_finviz,
