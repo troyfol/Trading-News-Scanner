@@ -236,6 +236,11 @@ WIRE_HEADERS = {
 MIN_SCRAPE_INTERVAL = 1.0  # default; user-tunable via Settings dialog
 MIN_SCRAPE_INTERVAL_RANGE = (0.1, 10.0)
 MIN_SEC_INTERVAL = 0.15  # SEC fair-access: 10 req/s cap; stay well under
+# Minutes between automatic Finviz + SEC re-checks of the ticker on screen.
+# 0 turns them off. (New wire headlines appear regardless: those are
+# downloaded anyway, so showing them costs no extra requests.)
+LIVE_REFRESH_MIN_DEFAULT = 5
+LIVE_REFRESH_MIN_RANGE = (0, 60)
 
 # HTTP statuses that mean "this CIK will not resolve for the rest of this
 # session", so a negative cache entry is safe. Everything else (403, 429,
@@ -836,6 +841,10 @@ class RSSWorker:
         # ``DataFetcher.get_wires`` call would otherwise do.
         self._items_mirror: list = []
         self._items_loaded = False
+        # Bumped whenever a merge adds headlines. The UI compares it once a
+        # second to learn there is something new to show, which keeps every
+        # widget call on the Tk thread.
+        self.merge_seq = 0
     
     _SOURCE_LABELS = {"YH": "Yahoo", "PR": "PRNew", "ST": "STitn",
                       # Retired 2026-08-11 (see FEEDS). Kept so items
@@ -1123,6 +1132,8 @@ class RSSWorker:
                 self.save_cache(merged)
             self._items_mirror = merged
             self._items_loaded = True
+            if count_new > 0:
+                self.merge_seq += 1
             return merged
 
     def get_items_snapshot(self):
@@ -1510,10 +1521,13 @@ class DataFetcher:
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="MS-Fetch",
         )
-        # Per-session submissions cache, keyed by padded CIK. Used by
-        # scrape_sec_data AND list_earnings_filings so we don't refetch
-        # the same submissions JSON twice per ticker (it's ~50–500 KB
-        # per call and the data never changes within a session).
+        # Short-lived submissions cache: key -> (monotonic time, payload).
+        # Keyed by padded CIK, or by file name for an older history page.
+        # Used by scrape_sec_data AND list_earnings_filings so one ticker
+        # visit doesn't fetch the same 50-500 KB twice. It must EXPIRE:
+        # companies file 8-Ks and shelves during the day, and this app
+        # stays open all day. Keeping entries for the session meant an
+        # S-3 filed after the first look read "Shelf: NO" until restart.
         self._submissions_cache: "OrderedDict[str, dict]" = OrderedDict()
         self._submissions_cache_lock = threading.Lock()
 
@@ -1523,6 +1537,21 @@ class DataFetcher:
     # oldest (matching the _xbrl_facts_cache / _oneliner_cache pattern).
     _EA_CACHE_MAX = 512
     _SUBMISSIONS_CACHE_MAX = 256
+    # Lifetimes (seconds). See the _submissions_cache note in __init__.
+    _SUBMISSIONS_TTL = 300.0
+    _SUBMISSIONS_NEG_TTL = 3600.0     # 404 / 410: this CIK has no page
+    _SUBMISSIONS_PAGE_TTL = 3600.0    # older history pages barely change
+    _EA_TTL = 900.0
+
+    def invalidate(self, symbol, cik, earnings_page=True):
+        """Forget cached data for one ticker so the next fetch is live.
+        Used by the refresh button and by the timed re-check."""
+        if cik and str(cik).isdigit():
+            with self._submissions_cache_lock:
+                self._submissions_cache.pop(str(cik).zfill(10), None)
+        if earnings_page and symbol:
+            with self._ea_cache_lock:
+                self._ea_cache.pop(symbol.upper().strip(), None)
 
     @staticmethod
     def _evict_lru(cache, max_len):
@@ -1745,28 +1774,42 @@ class DataFetcher:
                 best = dt
         return best
 
-    def _fetch_submissions(self, cik_padded):
+    def _fetch_submissions(self, cik_padded, allow_stale=False):
         """Fetch + cache the submissions JSON for ``cik_padded``. Sets
         ``self.sec_status`` to OK/ERR. Returns the parsed dict or None.
 
         Caching means scrape_sec_data and list_earnings_filings can
-        both run against the same cached blob without refetching."""
+        both run against the same cached blob without refetching. Entries
+        expire (see ``_SUBMISSIONS_TTL``). ``allow_stale`` returns an
+        expired payload when the re-fetch fails: right for a list of past
+        filings, wrong for "has anything been filed today?"."""
+        url = f"https://data.sec.gov/submissions/CIK{cik_padded}.json"
+        return self._fetch_sec_json(cik_padded, url, self._SUBMISSIONS_TTL,
+                                    allow_stale=allow_stale)
+
+    def _fetch_sec_json(self, cache_key, url, ttl, allow_stale=False):
         with self._submissions_cache_lock:
-            cached = self._submissions_cache.get(cik_padded)
-            if cached is not None:
-                self._submissions_cache.move_to_end(cik_padded)
-        if cached is not None:
+            entry = self._submissions_cache.get(cache_key)
+            if entry is not None:
+                self._submissions_cache.move_to_end(cache_key)
+        stale = None
+        if entry is not None:
+            stamped, cached = entry
+            age = time.monotonic() - stamped
             # Only a real payload means "SEC answered". The empty-dict
             # sentinel is a remembered FAILURE — reporting OK for it made
             # the status light go green while every consumer got nothing,
             # so the UI asserted "Shelf: NO" with a healthy indicator.
-            if cached:
+            if cached and age < ttl:
                 self.sec_status = "OK"
                 return cached
-            self.sec_status = "ERR"
-            return None
-        url = f"https://data.sec.gov/submissions/CIK{cik_padded}.json"
+            if not cached and age < self._SUBMISSIONS_NEG_TTL:
+                self.sec_status = "ERR"
+                return None
+            if cached and allow_stale:
+                stale = cached
         self._sec_throttle()
+        r = None
         try:
             r = self.session.get(url, headers=HEADERS, timeout=10, stream=True)
             if r.status_code != 200:
@@ -1780,28 +1823,36 @@ class DataFetcher:
                 # asking SEC again.
                 if r.status_code in _SEC_PERMANENT_STATUSES:
                     with self._submissions_cache_lock:
-                        self._submissions_cache[cik_padded] = {}
+                        self._submissions_cache[cache_key] = (
+                            time.monotonic(), {})
                         self._evict_lru(self._submissions_cache,
                                         self._SUBMISSIONS_CACHE_MAX)
-                else:
-                    _log.debug("SEC submissions %s: transient HTTP %d, "
-                               "not cached", cik_padded, r.status_code)
-                return None
+                    return None
+                _log.debug("SEC submissions %s: transient HTTP %d, "
+                           "not cached", cache_key, r.status_code)
+                return stale
             # stream=True + _read_capped bounds the submissions blob before
             # json parse (this then lands in the cache, so capping it also
             # bounds resident cache memory).
-            raw = _read_capped(r, _HTTP_MAX_BYTES_SEC_JSON)
+            data = json.loads(_read_capped(r, _HTTP_MAX_BYTES_SEC_JSON))
+            if not isinstance(data, dict):
+                raise ValueError("submissions payload is not an object")
             self.sec_status = "OK"
-            data = json.loads(raw)
             with self._submissions_cache_lock:
-                self._submissions_cache[cik_padded] = data
+                self._submissions_cache[cache_key] = (time.monotonic(), data)
                 self._evict_lru(self._submissions_cache,
                                 self._SUBMISSIONS_CACHE_MAX)
             return data
         except (requests.RequestException, OSError, json.JSONDecodeError,
-                KeyError, ValueError):
+                KeyError, ValueError, RecursionError):
             self.sec_status = "ERR"
-            return None
+            return stale
+        finally:
+            if r is not None:
+                try:
+                    r.close()
+                except Exception:
+                    pass
 
     def list_earnings_filings(self, resolved_cik):
         """Return ALL 10-K/10-Q filings from the cached submissions
@@ -1813,7 +1864,7 @@ class DataFetcher:
         if not resolved_cik or not str(resolved_cik).isdigit():
             return []
         cik_padded = str(resolved_cik).zfill(10)
-        data = self._fetch_submissions(cik_padded)
+        data = self._fetch_submissions(cik_padded, allow_stale=True)
         if not data:
             return []
         recent = data.get("filings", {}).get("recent", {})
@@ -1854,16 +1905,19 @@ class DataFetcher:
         return out
 
     def scrape_sec_data(self, symbol, resolved_cik):
-        """Single primary call to data.sec.gov for shelf (S-3) and
-        recent-filing status. If no S-3 in the recent block AND the
-        filer overflowed the recent cap, follow the pagination links
-        in ``filings.files`` until either an in-window S-3 is found or
-        we run out of pages (R4).
+        """Single primary call to data.sec.gov for shelf (S-3, or F-3 for
+        a foreign issuer) and recent-filing status. If no shelf in the
+        recent block AND the filer overflowed the recent cap, follow the
+        pagination links in ``filings.files`` until either an in-window
+        shelf is found or we run out of pages (R4).
 
-        Returns ``(has_s3, recent_status, recent_earnings)``.
+        Returns ``(shelf, recent_status, recent_earnings)``. ``shelf`` is
+        ``"S-3"`` / ``"F-3"`` (truthy), ``False``, or ``None``.
 
-        ``has_s3`` / ``recent_status`` are ``None`` when SEC was never
-        successfully queried (no CIK resolved, or the fetch failed). That
+        ``shelf`` / ``recent_status`` are ``None`` when SEC was never
+        successfully queried (no CIK resolved, or the fetch failed), and
+        ``shelf`` also when an older history page could not be read: a
+        page we never saw can't prove there is no shelf on it. That
         is DISTINCT from ``False`` / ``2``, which are positive findings
         ("no shelf on file", "nothing filed in 48h"). The caller renders
         the None case as an em-dash instead of asserting a negative — a
@@ -1909,8 +1963,8 @@ class DataFetcher:
                 if diff <= 0: recent_status = 0
                 elif diff <= 1: recent_status = 1
 
-            # Check ``recent`` for S-3 within 3 years.
-            has_s3 = self._scan_for_s3(forms, dates, cutoff_3y)
+            # Check ``recent`` for a shelf within 3 years.
+            has_s3 = self._scan_for_shelf(forms, dates, cutoff_3y)
 
             # Most-recent past 10-K or 10-Q. Strict form match — 8-Ks
             # (even Item 2.02 earnings-release ones) and amendments
@@ -1919,7 +1973,7 @@ class DataFetcher:
             # rather than trusting array order.
             best_re_date = None
             for i, form in enumerate(forms):
-                form_u = form.upper()
+                form_u = (form or "").upper()
                 if form_u not in ("10-K", "10-Q"):
                     continue
                 if i >= len(dates):
@@ -1955,6 +2009,7 @@ class DataFetcher:
             # of these; a handful (high-volume issuers) have 1–3.
             if not has_s3:
                 older_files = data.get("filings", {}).get("files", []) or []
+                unread_page = False
                 for f_meta in older_files:
                     fname = f_meta.get("name")
                     if not fname:
@@ -1977,48 +2032,56 @@ class DataFetcher:
                             break
                     except (ValueError, TypeError):
                         pass
-                    page_url = f"https://data.sec.gov/submissions/{fname}"
-                    self._sec_throttle()
-                    try:
-                        rp = self.session.get(page_url, headers=HEADERS,
-                                              timeout=10, stream=True)
-                        if rp.status_code != 200:
-                            continue
-                        page_data = json.loads(
-                            _read_capped(rp, _HTTP_MAX_BYTES_SEC_JSON))
-                    except (requests.RequestException, OSError,
-                            json.JSONDecodeError, ValueError):
+                    page_data = self._fetch_sec_json(
+                        fname, f"https://data.sec.gov/submissions/{fname}",
+                        self._SUBMISSIONS_PAGE_TTL, allow_stale=True)
+                    if not page_data:
+                        unread_page = True
                         continue
-                    page_forms = page_data.get("form", [])
-                    page_dates = page_data.get("filingDate", [])
-                    if self._scan_for_s3(page_forms, page_dates, cutoff_3y):
-                        has_s3 = True
+                    has_s3 = self._scan_for_shelf(
+                        page_data.get("form", []),
+                        page_data.get("filingDate", []), cutoff_3y)
+                    if has_s3:
                         break
-        except (requests.RequestException, OSError, json.JSONDecodeError, KeyError):
+                if unread_page and not has_s3:
+                    has_s3 = None
+                    self.sec_status = "ERR"
+        except Exception as exc:
+            # Untrusted JSON: whatever shape broke the walk, the answer is
+            # now unknown. Never let a half-finished walk assert "no shelf".
+            _log.warning("SEC submissions for %s could not be read (%s)",
+                         cik_padded, type(exc).__name__)
             self.sec_status = "ERR"
+            return None, None, recent_earnings
         return has_s3, recent_status, recent_earnings
 
-    @staticmethod
-    def _scan_for_s3(forms, dates, cutoff_date):
-        """Return True if any form in ``forms`` starts with 'S-3' and
-        its corresponding date is on/after ``cutoff_date``."""
+    # Shelf registrations: S-3 for US issuers, F-3 for foreign private
+    # ones. The prefixes also take in -ASR (automatic), /A and MEF variants.
+    _SHELF_FORMS = ("S-3", "F-3")
+
+    @classmethod
+    def _scan_for_shelf(cls, forms, dates, cutoff_date):
+        """The newest shelf form type (``"S-3"`` / ``"F-3"``) dated
+        on/after ``cutoff_date``, else ``False``."""
+        best = (None, False)
         for i, form in enumerate(forms):
-            if not form.upper().startswith("S-3"):
-                continue
-            if i >= len(dates):
+            form_u = (form or "").upper()
+            kind = next((k for k in cls._SHELF_FORMS
+                         if form_u.startswith(k)), None)
+            if kind is None or i >= len(dates):
                 continue
             try:
                 f_date = datetime.strptime(dates[i], "%Y-%m-%d").date()
             except (ValueError, TypeError):
                 continue
-            if f_date >= cutoff_date:
-                return True
-        return False
+            if f_date >= cutoff_date and (best[0] is None or f_date > best[0]):
+                best = (f_date, kind)
+        return best[1]
 
     def fetch_finviz_earnings(self, symbol):
         """Fetch + parse the finviz ty=ea earnings page for ``symbol``,
         returning canonical per-quarter rows (with computed YoY), oldest
-        -> newest. Cached per session per symbol and routed through the
+        -> newest. Cached per symbol for ``_EA_TTL`` and routed through the
         same rate limiter as ``scrape_finviz``. Returns ``[]`` on any
         failure / no coverage (cached too, so a miss isn't re-fetched).
 
@@ -2028,9 +2091,10 @@ class DataFetcher:
         if not sym:
             return []
         with self._ea_cache_lock:
-            if sym in self._ea_cache:
+            entry = self._ea_cache.get(sym)
+            if entry is not None and time.monotonic() - entry[0] < self._EA_TTL:
                 self._ea_cache.move_to_end(sym)
-                return self._ea_cache[sym]
+                return entry[1]
         rows = []
         # Only cache a NEGATIVE ([] ) when the fetch genuinely completed
         # and the page is a real finviz quote page that simply has no
@@ -2080,7 +2144,7 @@ class DataFetcher:
             cache_result = False
         if cache_result:
             with self._ea_cache_lock:
-                self._ea_cache[sym] = rows
+                self._ea_cache[sym] = (time.monotonic(), rows)
                 self._evict_lru(self._ea_cache, self._EA_CACHE_MAX)
         return rows
 
@@ -2094,7 +2158,9 @@ class DataFetcher:
             self.last_scrape_time = time.time()
         
         url = f"https://finviz.com/quote.ashx?t={url_quote(symbol, safe='')}&p=d"
-        meta = {"name": "", "catalyst": "", "float": "", "short": "", "sector": "", "country": "", "mcap": "", "rvol": "", "is_low": False, "earnings": "", "eps_surprise": "", "sales_surprise": ""}
+        # ``fetch_ok`` travels with the result: finviz_status is shared by
+        # every in-flight scrape, so it can't say which ticker's failed.
+        meta = {"name": "", "catalyst": "", "float": "", "short": "", "sector": "", "country": "", "mcap": "", "rvol": "", "is_low": False, "earnings": "", "eps_surprise": "", "sales_surprise": "", "fetch_ok": False}
         items = []
         try:
             r = self.session.get(url, headers=BROWSER_HEADERS, timeout=10,
@@ -2108,9 +2174,9 @@ class DataFetcher:
             # is buffered into BeautifulSoup. Oversize raises ValueError ->
             # ERR (handled like a non-200, fields left untouched).
             raw = _read_capped(r, _HTTP_MAX_BYTES_SCRAPE_HTML)
-            self.finviz_status = "OK"
 
             soup = BeautifulSoup(raw, "html.parser")
+            snapshot_seen = False
             
             try:
                 title_text = soup.find("title").get_text(strip=True)
@@ -2152,6 +2218,8 @@ class DataFetcher:
                     # each pair twice.
                     for i in range(0, len(tds)-1, 2):
                         txt = tds[i].get_text(strip=True).lower()
+                        if "market cap" in txt or "rel volume" in txt:
+                            snapshot_seen = True
                         # Cap at the source: this value is remote-controlled
                         # and every consumer below either renders it into a
                         # main-thread Tk label or regex-parses it.
@@ -2189,10 +2257,22 @@ class DataFetcher:
                     headline = link.get_text(strip=True) if link else tds[1].get_text(strip=True)
                     items.append({
                         "date": curr_date.isoformat(), "time": time_part, "age": self.get_time_ago(curr_date, time_part),
-                        "headline": headline, "url": link["href"] if link else "", "source": "Finviz", "is_today": (curr_date == today_date)
+                        "headline": headline, "url": (link.get("href") or "") if link else "", "source": "Finviz", "is_today": (curr_date == today_date)
                     })
-        except (requests.RequestException, OSError, AttributeError, ValueError):
-            # ValueError covers an oversize body from _read_capped.
+            # A 200 is not proof of a quote page. A bot challenge, or a
+            # redesign the parser no longer understands, also answers 200
+            # and used to leave a green light over blank fields. Every real
+            # quote page (stock or ETF) carries these two snapshot labels.
+            meta["fetch_ok"] = snapshot_seen
+            self.finviz_status = "OK" if snapshot_seen else "ERR"
+            if not snapshot_seen:
+                _log.warning("finviz %s: HTTP 200 but no snapshot table",
+                             symbol)
+        except Exception as exc:
+            # Broad on purpose: this parses remote markup, and anything that
+            # escapes here would look to the caller like no data at all.
+            _log.warning("finviz %s: %s", symbol, type(exc).__name__)
+            meta["fetch_ok"] = False
             self.finviz_status = "ERR"
         return meta, items
 
@@ -3738,6 +3818,20 @@ class ScannerApp(tk.Tk):
         # Saved column widths for restoring wires layout when exiting
         # historical mode. Populated on enter, consumed on exit.
         self._wires_col_widths = None
+        # What the last fetch said about ``_data_symbol``; see
+        # update_full_data (last good values) and _live_tick. Created here,
+        # before apply_theme / apply_search run their first repaints.
+        self._data_symbol = None
+        self._current_fv_items = []
+        self._current_shelf = None
+        self._current_sec_recent = None
+        self._rendered_rows = None
+        self._last_fetch_mono = time.monotonic()
+        self._live_fetch_busy = 0.0     # start time of a running job
+        self._live_wires_busy = 0.0
+        self._live_wires_seq = 0
+        self._live_wires_at = 0.0
+        self.live_refresh_min = self._pending_live_refresh_min
         # Per-session enrichment caches. companyfacts blobs are 1–10 MB
         # and nearly static; 1-liners come from primary docs that
         # never change after filing. Both keyed by stable IDs.
@@ -4083,16 +4177,32 @@ class ScannerApp(tk.Tk):
         tk.Label(wrap, text="Finviz", font=std_bold, **lbl_conf).grid(
             row=0, column=0, sticky="w", pady=(0, 4),
         )
-        tk.Label(wrap, text="Request interval (sec)", font=std, **lbl_conf).grid(
-            row=1, column=0, sticky="w", padx=(12, 6),
+        # Two controls nested in the one row this section reserved (see the
+        # note on row 10 about this dialog's hardcoded row numbers).
+        fv_box = tk.Frame(wrap, bg=c["BG"])
+        fv_box.grid(row=1, column=0, columnspan=4, sticky="w", padx=(12, 0))
+        tk.Label(fv_box, text="Request interval (sec)", font=std, **lbl_conf).grid(
+            row=0, column=0, sticky="w", padx=(0, 6),
         )
         var_throttle = tk.StringVar(value=f"{self.fetcher.finviz_min_interval:.2f}")
-        ent_throttle = tk.Entry(wrap, textvariable=var_throttle, width=8, font=std, **ent_conf)
-        ent_throttle.grid(row=1, column=1, sticky="w")
+        ent_throttle = tk.Entry(fv_box, textvariable=var_throttle, width=8, font=std, **ent_conf)
+        ent_throttle.grid(row=0, column=1, sticky="w")
         tk.Label(
-            wrap, text=f"  ({rng_lo:g}–{rng_hi:g}; lower = faster, more rate-limit risk)",
+            fv_box, text=f"  ({rng_lo:g}–{rng_hi:g}; lower = faster, more rate-limit risk)",
             font=small, bg=c["BG"], fg=c["CREDIT"],
-        ).grid(row=1, column=2, columnspan=3, sticky="w")
+        ).grid(row=0, column=2, sticky="w")
+        live_lo, live_hi = LIVE_REFRESH_MIN_RANGE
+        tk.Label(fv_box, text="Re-check ticker every (min)", font=std, **lbl_conf).grid(
+            row=1, column=0, sticky="w", padx=(0, 6), pady=(4, 0),
+        )
+        var_live_min = tk.StringVar(value=str(self.live_refresh_min))
+        tk.Entry(fv_box, textvariable=var_live_min, width=8, font=std,
+                 **ent_conf).grid(row=1, column=1, sticky="w", pady=(4, 0))
+        tk.Label(
+            fv_box, text=f"  ({live_lo}–{live_hi}; Finviz + SEC for the ticker on screen, "
+                         f"0 = off. New wire headlines always appear by themselves)",
+            font=small, bg=c["BG"], fg=c["CREDIT"],
+        ).grid(row=1, column=2, sticky="w", pady=(4, 0))
 
         # ----- Earnings section -----
         tk.Label(wrap, text="Earnings", font=std_bold, **lbl_conf).grid(
@@ -4537,6 +4647,14 @@ class ScannerApp(tk.Tk):
             if not (rng_lo <= throttle_val <= rng_hi):
                 err_lbl.config(text=f"Finviz interval must be {rng_lo:g}–{rng_hi:g}")
                 return
+            try:
+                live_min_val = int(var_live_min.get().strip())
+            except ValueError:
+                live_min_val = -1
+            if not (live_lo <= live_min_val <= live_hi):
+                err_lbl.config(text=f"Re-check interval must be a whole number "
+                                    f"of minutes, {live_lo}–{live_hi} (0 = off)")
+                return
             # Validate float cutoff (entered in millions of shares) + colors.
             try:
                 float_cut_m = float(var_float_cut.get().strip())
@@ -4601,6 +4719,7 @@ class ScannerApp(tk.Tk):
                     return
             # Apply
             self.fetcher.finviz_min_interval = throttle_val
+            self.live_refresh_min = live_min_val
             # Float coloration — cutoff (millions -> shares) + colors.
             self.fetcher.float_low_threshold = float_cut_m * 1_000_000
             self.float_low_color = float_low_val
@@ -4704,6 +4823,7 @@ class ScannerApp(tk.Tk):
             # (#18). Best-effort merge so it never blocks the Save.
             self._merge_persist_settings({
                 "finviz_min_interval": float(self.fetcher.finviz_min_interval),
+                "live_refresh_min": int(self.live_refresh_min),
                 "float_low_threshold": float(self.fetcher.float_low_threshold),
                 "float_low_color": str(getattr(self, "float_low_color", "") or ""),
                 "float_high_color": str(getattr(self, "float_high_color", "") or ""),
@@ -5009,6 +5129,11 @@ class ScannerApp(tk.Tk):
                 pass
             last["WATCH_STALL"] = stall_key
 
+        try:
+            self._live_tick()
+        except Exception as exc:    # never let this stop the loop below
+            _log.warning("live tick failed: %s", type(exc).__name__)
+
         self.after(1000, self.status_loop)
 
     def change_symbol(self, sym, win_name):
@@ -5027,6 +5152,16 @@ class ScannerApp(tk.Tk):
         self.current_symbol = sym
         self.current_window_name = win_name
         self.current_recent_earnings = None
+        # Drop the old ticker's data with its name. A repaint that lands
+        # before the new fetch returns (a parquet reload, a theme switch,
+        # an early double-click on the earnings row) read the PREVIOUS
+        # company's Finviz figures under the new symbol.
+        self.current_meta = {}
+        self._current_fv_items = []
+        self._current_shelf = None
+        self._current_sec_recent = None
+        self._data_symbol = None
+        self._last_fetch_mono = time.monotonic()
         self.lbl_symbol.config(text=sym)
         self.lbl_name.config(text=win_name if win_name else "")
         self.lbl_shelf.config(text="Shelf: —", fg=self.colors["CREDIT"])
@@ -5059,7 +5194,8 @@ class ScannerApp(tk.Tk):
         if (self.current_cik is None
                 and not self.fetcher.cik_resolver.loaded):
             self.after(1000, lambda s=sym, g=gen: self._retry_cik_resolve(s, g))
-        threading.Thread(target=self.bg_fetch, args=(sym, gen), daemon=True).start()
+        threading.Thread(target=self.bg_fetch,
+                         args=(sym, gen, self.current_cik), daemon=True).start()
 
     def _retry_cik_resolve(self, sym, gen):
         # If a newer symbol change has come along, drop this retry.
@@ -5075,32 +5211,52 @@ class ScannerApp(tk.Tk):
                 self._fetch_gen += 1
                 new_gen = self._fetch_gen
             threading.Thread(
-                target=self.bg_fetch, args=(sym, new_gen), daemon=True,
+                target=self.bg_fetch, args=(sym, new_gen, cik), daemon=True,
             ).start()
 
-    def bg_fetch(self, sym, gen):
-        if gen != self._fetch_gen: return
-        future_meta = self.fetcher.submit(self.fetcher.scrape_finviz, sym)
-        future_sec = self.fetcher.submit(
-            self.fetcher.scrape_sec_data, sym, self.current_cik,
-        )
-        # Guard the blocking result() calls. The scrapers catch only
-        # narrow tuples, so an unanticipated exception (a non-string/None
-        # in untrusted SEC JSON, an index slip, a bad strptime) would
-        # re-raise here, silently kill this daemon thread (windowed exe ->
-        # no stderr), and never schedule update_full_data — stranding the
-        # row on "Loading...". Fall back to empty/default meta (matching
-        # _do_manual_refresh) so the row always clears. The underlying
-        # request timeouts (10-20s) already bound how long result() waits.
+    def _fetch_symbol_data(self, sym, cik):
+        """Finviz + SEC for one ticker, in parallel. Worker threads only.
+
+        Returns ``(meta, fv_items, shelf, sec_recent, recent_earnings,
+        failed)``; ``failed`` names the sources that gave no usable answer.
+
+        Each source stands alone. Both results used to be read inside one
+        try, so a hiccup parsing Finviz news also threw away SEC's answer
+        and "Shelf: YES" became "Shelf: —". An exception is contained here
+        because this runs on daemon threads in a windowed exe: if it
+        escaped, the row would sit on "Loading..." with nothing logged.
+        The request timeouts (10-20 s) bound how long result() waits."""
+        fut_fv = self.fetcher.submit(self.fetcher.scrape_finviz, sym)
+        fut_sec = self.fetcher.submit(self.fetcher.scrape_sec_data, sym, cik)
+        failed = []
+        meta, fv_items = {}, []
         try:
-            meta, fv_items = future_meta.result()
-            has_s3, sec_recent_status, recent_earnings = future_sec.result()
+            meta, fv_items = fut_fv.result()
+            if not meta.get("fetch_ok", True):
+                failed.append("Finviz")
         except Exception as exc:
-            _log.warning("bg_fetch failed for %s: %s", sym, type(exc).__name__)
-            # None (not False/2) — the fetch failed, so the SEC fields are
-            # UNKNOWN and render as "—" rather than as a negative finding.
-            meta, fv_items, has_s3, sec_recent_status, recent_earnings = \
-                {}, [], None, None, None
+            _log.warning("finviz fetch failed for %s: %s",
+                         sym, type(exc).__name__)
+            failed.append("Finviz")
+        # None (not False/2) = UNKNOWN, rendered "—"; see scrape_sec_data.
+        shelf = sec_recent = recent_earnings = None
+        try:
+            shelf, sec_recent, recent_earnings = fut_sec.result()
+            # No CIK is "nothing to ask", not a failure.
+            if cik and (shelf is None or sec_recent is None):
+                failed.append("SEC")
+        except Exception as exc:
+            _log.warning("SEC fetch failed for %s: %s",
+                         sym, type(exc).__name__)
+            failed.append("SEC")
+        return meta, fv_items, shelf, sec_recent, recent_earnings, tuple(failed)
+
+    def bg_fetch(self, sym, gen, cik=None, live=False):
+        """Daemon thread: fetch everything for ``sym`` and paint it.
+        ``live`` is the timed re-check of a ticker already on screen."""
+        if gen != self._fetch_gen: return
+        meta, fv_items, has_s3, sec_recent_status, recent_earnings, failed = \
+            self._fetch_symbol_data(sym, cik)
         # Filter the in-memory wires cache for the active symbol on this
         # daemon thread instead of the Tk main thread (audit: 500-row
         # regex walk was previously paid synchronously in change_symbol).
@@ -5116,10 +5272,80 @@ class ScannerApp(tk.Tk):
         try:
             self.after(0, lambda: self.update_full_data(
                 sym, meta, fv_items, has_s3, sec_recent_status, recent_earnings,
-                precomputed_wires=wires,
+                precomputed_wires=wires, failed=failed, live=live,
             ))
         except (RuntimeError, tk.TclError):
             pass
+
+    # ------------------------------------------------------------------
+    # Keeping the ticker on screen current
+    # ------------------------------------------------------------------
+    # Re-read the wires at least this often even when none arrived, so the
+    # Age column and the Today filter keep moving.
+    _WIRES_REPAINT_SEC = 60.0
+    # A background job that hasn't reported back after this long is treated
+    # as lost, so one stuck request can't switch live updates off for good.
+    _LIVE_JOB_MAX_SEC = 120.0
+
+    def _live_tick(self):
+        """Called every second by status_loop. Until v2.6.0 the list only
+        changed on a ticker switch or ↻: the wires kept downloading in the
+        background, and someone watching one chart never saw them."""
+        sym = self.current_symbol
+        if not sym or self._data_symbol != sym:
+            return      # nothing on screen yet, or still loading
+        now = time.monotonic()
+
+        def busy(started):      # 0.0 = idle, else when the job began
+            return bool(started) and now - started < self._LIVE_JOB_MAX_SEC
+        seq = self.fetcher.rss_worker.merge_seq
+        if (not busy(self._live_wires_busy)
+                and (seq != self._live_wires_seq
+                     or now - self._live_wires_at >= self._WIRES_REPAINT_SEC)):
+            self._live_wires_busy = now
+            self._live_wires_seq = seq
+            self._live_wires_at = now
+            threading.Thread(target=self._live_wires_worker,
+                             args=(sym, self._fetch_gen), daemon=True).start()
+        minutes = self.live_refresh_min
+        if (minutes > 0 and not self.historical_active
+                and not busy(self._live_fetch_busy)
+                and now - self._last_fetch_mono >= minutes * 60):
+            self._live_fetch_busy = now
+            self._last_fetch_mono = now     # also paces retries on failure
+            threading.Thread(
+                target=self._live_fetch_worker,
+                args=(sym, self._fetch_gen, self.current_cik),
+                daemon=True).start()
+
+    def _live_wires_worker(self, sym, gen):
+        # The headline regex runs here, not on the Tk thread: a full
+        # week of wires is thousands of rows.
+        wires = None
+        try:
+            wires = self.fetcher.get_wires(sym)
+        except Exception as exc:
+            _log.warning("live wires failed: %s", type(exc).__name__)
+
+        def done():
+            self._live_wires_busy = 0.0
+            if wires is not None and gen == self._fetch_gen:
+                self.current_items = self._merge_items(
+                    wires, self._current_fv_items)
+                self.refresh_ui()
+        self._marshal(done)
+
+    def _live_fetch_worker(self, sym, gen, cik):
+        try:
+            # Keep the earnings page: it has its own, longer lifetime.
+            self.fetcher.invalidate(sym, cik, earnings_page=False)
+            self.bg_fetch(sym, gen, cik, live=True)
+        except Exception as exc:
+            _log.warning("live re-check failed: %s", type(exc).__name__)
+        finally:
+            def done():
+                self._live_fetch_busy = 0.0
+            self._marshal(done)
 
     def manual_refresh(self):
         """User-pressed refresh: pull RSS feeds + Finviz + SEC now and
@@ -5135,8 +5361,14 @@ class ScannerApp(tk.Tk):
             self._fetch_gen += 1
             gen = self._fetch_gen
         sym = self.current_symbol
+        # A ticker the SEC list didn't know at switch time may be in the
+        # refreshed list by now.
+        if sym and not self.current_cik:
+            self.current_cik = self.fetcher.cik_resolver.get_cik(
+                sym, self.current_window_name)
         threading.Thread(
-            target=self._do_manual_refresh, args=(sym, gen), daemon=True,
+            target=self._do_manual_refresh,
+            args=(sym, gen, self.current_cik), daemon=True,
         ).start()
 
     def _release_refresh_button(self):
@@ -5152,7 +5384,7 @@ class ScannerApp(tk.Tk):
         except tk.TclError:
             pass  # window already destroyed
 
-    def _do_manual_refresh(self, sym, gen):
+    def _do_manual_refresh(self, sym, gen, cik=None):
         # Everything is wrapped so the button is ALWAYS released. Two
         # separate paths used to strand it disabled: the stale-generation
         # early returns below (change_symbol bumps _fetch_gen on every
@@ -5183,28 +5415,26 @@ class ScannerApp(tk.Tk):
             # 2. Re-scrape Finviz + SEC for the current symbol (if any).
             # None = unknown (renders "—"); see scrape_sec_data's contract.
             meta, fv_items, has_s3, sec_recent_status, recent_earnings = {}, [], None, None, None
+            failed, wires = (), None
             if sym:
+                # The button means "ask again", so bypass the caches. It
+                # used to be served the session's first answer.
+                self.fetcher.invalidate(sym, cik)
+                (meta, fv_items, has_s3, sec_recent_status, recent_earnings,
+                 failed) = self._fetch_symbol_data(sym, cik)
+                # Filter the wires here, off the Tk thread.
                 try:
-                    future_meta = self.fetcher.submit(self.fetcher.scrape_finviz, sym)
-                    future_sec = self.fetcher.submit(
-                        self.fetcher.scrape_sec_data, sym, self.current_cik,
-                    )
-                    meta, fv_items = future_meta.result()
-                    has_s3, sec_recent_status, recent_earnings = future_sec.result()
+                    wires = self.fetcher.get_wires(sym)
                 except Exception as exc:
-                    # Broadened from a narrow tuple + logged: an unanticipated
-                    # scraper error must NOT kill this thread before
-                    # _finish_manual_refresh re-enables btn_refresh, or the
-                    # button stays wedged disabled.
-                    _log.warning("manual refresh scrape failed for %s: %s",
-                                 sym, type(exc).__name__)
+                    _log.warning("manual refresh wires failed: %s",
+                                 type(exc).__name__)
 
             if gen != self._fetch_gen:
                 return
             self._marshal(
                 lambda: self._finish_manual_refresh(
                     sym, meta, fv_items, has_s3, sec_recent_status,
-                    recent_earnings, wires_cached,
+                    recent_earnings, wires_cached, failed, wires,
                 ),
             )
         finally:
@@ -5223,7 +5453,8 @@ class ScannerApp(tk.Tk):
             pass
 
     def _finish_manual_refresh(self, sym, meta, fv_items, has_s3, sec_recent_status,
-                               recent_earnings, wires_cached=False):
+                               recent_earnings, wires_cached=False,
+                               failed=(), wires=None):
         # try/finally as well: this runs as an `after` callback, so an
         # exception here is swallowed by Tk's report_callback_exception
         # (invisible in a console=False build) and would otherwise skip the
@@ -5231,18 +5462,19 @@ class ScannerApp(tk.Tk):
         # ~10 labels, so it is not exception-free by construction.
         try:
             if sym and sym == self.current_symbol:
-                self.update_full_data(sym, meta, fv_items, has_s3, sec_recent_status, recent_earnings)
+                self.update_full_data(sym, meta, fv_items, has_s3,
+                                      sec_recent_status, recent_earnings,
+                                      precomputed_wires=wires, failed=failed)
             elif not sym:
-                # No active symbol — just refresh the wires list from cache.
-                self.current_items = self.fetcher.get_wires(sym) if sym else self.current_items
-                self.refresh_ui()
-            self._set_last_refreshed_now(wires_cached=wires_cached)
+                self.refresh_ui()       # no active symbol: just repaint
+            self._set_last_refreshed_now(wires_cached=wires_cached,
+                                         failed=failed)
         except Exception as exc:
             _log.warning("manual refresh finish failed: %s", type(exc).__name__)
         finally:
             self._release_refresh_button()
 
-    def _set_last_refreshed_now(self, wires_cached=False):
+    def _set_last_refreshed_now(self, wires_cached=False, failed=()):
         if _ET_TZ is not None:
             now_et = datetime.now(_ET_TZ)
         else:
@@ -5251,13 +5483,45 @@ class ScannerApp(tk.Tk):
         # symbol but reused the cached wires. Say so rather than implying
         # everything on screen is freshly pulled.
         suffix = "  (wires cached)" if wires_cached else ""
+        stamp = now_et.strftime("%H:%M:%S")
+        # Name a source that didn't answer. If neither did, nothing on
+        # screen is newer than before, so don't claim a refresh at all.
+        if len(failed) >= 2:
+            text = f"Refresh FAILED: {stamp} ET"
+        elif failed:
+            text = f"Last Refreshed: {stamp} ET  ({failed[0]} failed){suffix}"
+        else:
+            text = f"Last Refreshed: {stamp} ET{suffix}"
         self.lbl_last_refresh.config(
-            text=f"Last Refreshed: {now_et.strftime('%H:%M:%S')} ET{suffix}"
+            text=text,
+            fg=self.colors["TXT_BAD" if failed else "CREDIT"],
         )
 
     def update_full_data(self, sym, meta, fv_items, has_s3, sec_recent_status,
-                         recent_earnings=None, precomputed_wires=None):
+                         recent_earnings=None, precomputed_wires=None,
+                         failed=(), live=False):
         if sym != self.current_symbol: return
+
+        # A re-check that failed says nothing new about this ticker, so the
+        # last good answer stays up (and "Last Refreshed" names the source
+        # that failed). Blanking it threw away data that was still valid.
+        # On the ticker's FIRST fetch there is nothing to keep.
+        have_prior = self._data_symbol == sym
+        if have_prior and "Finviz" in failed and self.current_meta:
+            meta, fv_items = self.current_meta, self._current_fv_items
+        if have_prior and "SEC" in failed:
+            if has_s3 is None: has_s3 = self._current_shelf
+            if sec_recent_status is None:
+                sec_recent_status = self._current_sec_recent
+            if recent_earnings is None:
+                recent_earnings = self.current_recent_earnings
+        unchanged = (have_prior and meta == self.current_meta
+                     and recent_earnings == self.current_recent_earnings)
+        self._data_symbol = sym
+        self._last_fetch_mono = time.monotonic()
+        self._current_fv_items = fv_items
+        self._current_shelf = has_s3
+        self._current_sec_recent = sec_recent_status
 
         # Most-recent past 10-K/10-Q for this CIK; used by the earnings
         # resolver as the EDGAR-tier fallback and as the accession seed
@@ -5293,7 +5557,8 @@ class ScannerApp(tk.Tk):
         else:
             self.lbl_shelf.config(text="Shelf: NO", fg=self.colors["CREDIT"])
 
-        self._update_etf_label(self.current_symbol)
+        if not live:    # same ticker: don't close an open ETF tooltip
+            self._update_etf_label(self.current_symbol)
 
         if sec_recent_status is None:
             self.lbl_sec_recent.config(text="SEC: —", fg=self.colors["FG"])
@@ -5301,16 +5566,7 @@ class ScannerApp(tk.Tk):
         elif sec_recent_status == 1: self.lbl_sec_recent.config(text="SEC: <48h", fg=self.colors["SEC_WARM"])
         else: self.lbl_sec_recent.config(text="SEC: >48h", fg=self.colors["SEC_COLD"])
 
-        seen_urls = set(); seen_headlines = set(); merged = []
-        for i in wires + fv_items:
-            clean_head = i['headline'].strip().lower()
-            u = i.get('url')
-            if u and u in seen_urls: continue
-            if clean_head in seen_headlines: continue
-            if u: seen_urls.add(u)
-            seen_headlines.add(clean_head)
-            merged.append(i)
-        self.current_items = merged
+        self.current_items = self._merge_items(wires, fv_items)
         self.current_meta = meta
 
         # MCap (always on, large font, optional gradient) + Float
@@ -5318,9 +5574,39 @@ class ScannerApp(tk.Tk):
         self._render_mcap_label()
         self._render_float_label()
 
-        self.refresh_meta_label()
+        # A timed re-check that changed nothing leaves the earnings row
+        # alone; repainting would blank and re-fetch its async YoY cells.
+        if not (live and unchanged):
+            self.refresh_meta_label()
         self.refresh_ui()
-        self._set_last_refreshed_now()
+        self._set_last_refreshed_now(failed=failed)
+
+    @staticmethod
+    def _item_sort_key(item):
+        """Newest first by date, then time. An item with no usable time
+        sorts after the timed ones of its day."""
+        try:
+            t = datetime.strptime(item.get("time") or "", "%I:%M%p")
+            minutes = t.hour * 60 + t.minute
+        except (ValueError, TypeError):
+            minutes = -1
+        return (item.get("date") or "", minutes)
+
+    @classmethod
+    def _merge_items(cls, wires, fv_items):
+        """One feed out of the wires and Finviz's news: duplicates
+        dropped (a wire wins over Finviz's copy), newest first."""
+        seen_urls = set(); seen_headlines = set(); merged = []
+        for i in list(wires) + list(fv_items):
+            clean_head = i['headline'].strip().lower()
+            u = i.get('url')
+            if u and u in seen_urls: continue
+            if clean_head in seen_headlines: continue
+            if u: seen_urls.add(u)
+            seen_headlines.add(clean_head)
+            merged.append(i)
+        merged.sort(key=cls._item_sort_key, reverse=True)
+        return merged
 
     # ------------------------------------------------------------------
     # Earnings chart popup (double-click on lbl_earnings).
@@ -6156,7 +6442,11 @@ class ScannerApp(tk.Tk):
     _XBRL_CACHE_MAX = 20
     _ONELINER_CACHE_MAX = 500
 
-    def _xbrl_get_or_fetch(self, cik_padded, ua):
+    # A filing reaches companyfacts some time after it is filed, so when a
+    # known accession is missing, ask again, but not more often than this.
+    _XBRL_REFETCH_SEC = 900.0
+
+    def _xbrl_get_or_fetch(self, cik_padded, ua, need_accession=None):
         """Thread-safe lookup + lazy fetch for the companyfacts cache.
 
         Returns the facts dict (with ``_accn_index`` pre-attached) or
@@ -6165,20 +6455,31 @@ class ScannerApp(tk.Tk):
         ``_XBRL_CACHE_MAX``."""
         if not cik_padded:
             return None
+        held = None
         with self._xbrl_facts_cache_lock:
             if cik_padded in self._xbrl_facts_cache:
                 self._xbrl_facts_cache.move_to_end(cik_padded)
-                return self._xbrl_facts_cache[cik_padded]
+                held = self._xbrl_facts_cache[cik_padded]
+                outdated = (
+                    held is not None and need_accession
+                    and need_accession not in (held.get("_accn_index") or {})
+                    and time.monotonic() - held.get("_fetched_at", 0.0)
+                    >= self._XBRL_REFETCH_SEC)
+                if not outdated:
+                    return held
         # Network fetch happens OUTSIDE the lock so a slow remote can't
         # block lookups for other CIKs. We re-acquire after to commit
         # (or to merge with a peer's result if we lost the race).
         facts, _ferr = HistoricalLookup.companyfacts(cik_padded, ua)
         with self._xbrl_facts_cache_lock:
             existing = self._xbrl_facts_cache.get(cik_padded)
-            if existing is not None:
+            if existing is not None and existing is not held:
                 self._xbrl_facts_cache.move_to_end(cik_padded)
-                return existing
+                return existing     # a concurrent caller got there first
+            if held is not None and not facts:
+                return held         # the re-ask failed; keep what we had
             if facts:
+                facts["_fetched_at"] = time.monotonic()
                 # Pre-build the accession index once, attached to the
                 # facts dict so HistoricalLookup._facts_for_filing can
                 # fast-path. Without this, each Pass-1 row in
@@ -6247,7 +6548,8 @@ class ScannerApp(tk.Tk):
             if gen != self._earnings_yoy_gen or sym != self.current_symbol:
                 return
             try:
-                facts = self._xbrl_get_or_fetch(cik_padded, ua)
+                facts = self._xbrl_get_or_fetch(
+                    cik_padded, ua, need_accession=accession)
                 if not facts:
                     return
                 yoy = HistoricalLookup.extract_yoy(
@@ -6454,7 +6756,8 @@ class ScannerApp(tk.Tk):
             # cache the historical-lookup enrichment and the main-row
             # YoY backfill use. The helper handles the lock, the
             # accn-index build, and LRU eviction.
-            facts = self._xbrl_get_or_fetch(cik_padded, ua)
+            facts = self._xbrl_get_or_fetch(
+                cik_padded, ua, need_accession=filings[0].get("accession"))
 
         # Pair every local row with its EDGAR filing ONCE, up front, by
         # nearest fiscal-quarter end (see _match_filings_to_periods).
@@ -10058,22 +10361,28 @@ class ScannerApp(tk.Tk):
         """Recompute hot/old/today/old tags for the rows already in the
         Treeview without re-inserting anything. Cheap and avoids the
         scroll-jump that ``tree.delete + tree.insert`` produces."""
+        new_tags = {}
+        today_str = _now_et().date().isoformat()
         for idx in self._displayed_indices:
             try:
                 item = self.current_items[idx]
             except (IndexError, TypeError):
                 continue
-            tag = "today" if item.get("is_today") else "old"
+            tag = "today" if item.get("date") == today_str else "old"
             headline = item.get("headline", "")
             headline_lower = headline.lower()
             if self._match_hot_words(headline, headline_lower, self.hot_words_new):
                 tag = "hot_new"
             elif self._match_hot_words(headline, headline_lower, self.hot_words_old):
                 tag = "hot_old"
+            new_tags[idx] = tag
             try:
                 self.tree.item(str(idx), tags=(tag,))
             except tk.TclError:
                 pass
+        if self._rendered_rows:     # keep refresh_ui's no-change test honest
+            self._rendered_rows = [(i, v, new_tags.get(i, t))
+                                   for i, v, t in self._rendered_rows]
 
     def _match_hot_words(self, headline, headline_lower, terms):
         for kind, pattern in terms:
@@ -10091,9 +10400,10 @@ class ScannerApp(tk.Tk):
         # refreshes, or switches symbols.
         if self.historical_active:
             return
-        self.tree.delete(*self.tree.get_children())
-        self._displayed_indices = []
-        today_date = datetime.now().date()
+        displayed, rows = [], []
+        # ET, like the dates on the items themselves.
+        today_date = _now_et().date()
+        today_str = today_date.isoformat()
         yesterday_str = (today_date - timedelta(days=1)).isoformat()
         # Search filters operate on the *base* visible set chosen by
         # the 48h/All/today radios, then narrow further by keyword
@@ -10102,12 +10412,15 @@ class ScannerApp(tk.Tk):
         kw_terms = self.search_keywords
         date_pred = self.search_date_pred
         for idx, item in enumerate(self.current_items):
+            # Judged now, not when the item was fetched: this list stays up
+            # for hours, and past midnight in an overnight session.
+            is_today = item['date'] == today_str
             show = False
             if self.var_all.get(): show = True
             elif self.var_48.get():
                 if item['date'] >= yesterday_str: show = True
             else:
-                if item['is_today']: show = True
+                if is_today: show = True
             if not show: continue
             if kw_terms:
                 head = item.get('headline', '')
@@ -10117,20 +10430,30 @@ class ScannerApp(tk.Tk):
                 d = item.get('date', '')
                 if not d or not date_pred(d):
                     continue
-            tag = "today" if item['is_today'] else "old"
+            tag = "today" if is_today else "old"
             headline_lower = item['headline'].lower()
             # New wins over Old when both match (leftmost-input priority).
             if self._match_hot_words(item['headline'], headline_lower, self.hot_words_new):
                 tag = "hot_new"
             elif self._match_hot_words(item['headline'], headline_lower, self.hot_words_old):
                 tag = "hot_old"
-            self._displayed_indices.append(idx)
-            self.tree.insert(
-                "", "end",
-                values=(self._link_cell(item.get('url')), item['date'],
-                        item['age'] or item['time'], item['headline']),
-                tags=(tag,), iid=str(idx),
-            )
+            displayed.append(idx)
+            rows.append((idx, (self._link_cell(item.get('url')), item['date'],
+                               self._item_age(item), item['headline']), tag))
+
+        self._displayed_indices = displayed
+        # A timed repaint usually changes nothing; leave the list alone
+        # then, so it can't flicker or move under the cursor.
+        if (rows and rows == self._rendered_rows
+                and len(self.tree.get_children()) == len(rows)):
+            return
+        anchor = self._capture_tree_position()
+        self.tree.delete(*self.tree.get_children())
+        for idx, values, tag in rows:
+            self.tree.insert("", "end", values=values, tags=(tag,),
+                             iid=str(idx))
+        self._rendered_rows = rows
+        self._restore_tree_position(anchor, rows)
 
         # A search filter that matches nothing renders exactly like a dead
         # feed. Say which one it is. Non-numeric iid, so on_double_click
@@ -10143,6 +10466,51 @@ class ScannerApp(tk.Tk):
                                     "filter — press Clear to show them"
                                     % len(self.current_items)),
             )
+
+    def _item_age(self, item):
+        """Age ("12m") for a headline from today, else its clock time."""
+        try:
+            d = datetime.strptime(item.get("date") or "", "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            return item.get("age") or item.get("time") or ""
+        return (self.fetcher.get_time_ago(d, item.get("time"))
+                or item.get("time") or "")
+
+    def _capture_tree_position(self):
+        """Remember the selected row and the first visible one by their
+        CONTENT, since row ids are positions and shift when news arrives.
+        None when there is nothing worth restoring."""
+        prev = self._rendered_rows
+        try:
+            kids = self.tree.get_children()
+            if not prev or len(kids) != len(prev):
+                return None
+            sel = self.tree.selection()
+            by_iid = {str(i): (v[1], v[3]) for i, v, _t in prev}
+            top = self.tree.yview()[0]
+            # At the very top: stay there, so new headlines are seen.
+            first = None
+            if top > 0.0:
+                v = prev[min(len(prev) - 1, round(top * len(prev)))][1]
+                first = (v[1], v[3])
+            return (by_iid.get(sel[0]) if sel else None, first)
+        except (tk.TclError, IndexError):
+            return None
+
+    def _restore_tree_position(self, anchor, rows):
+        if not anchor or not rows:
+            return
+        selected, first = anchor
+        where = {(v[1], v[3]): n for n, (_i, v, _t) in enumerate(rows)}
+        try:
+            if selected in where:
+                iid = str(rows[where[selected]][0])
+                self.tree.selection_set(iid)
+                self.tree.focus(iid)
+            if first in where:
+                self.tree.yview_moveto(where[first] / len(rows))
+        except tk.TclError:
+            pass
 
     # Whitelist of URL schemes we trust to hand to the OS browser.
     # Defense against `javascript:`, `file:`, `vbscript:`, or custom
@@ -10168,7 +10536,7 @@ class ScannerApp(tk.Tk):
         if not self.current_symbol or self.current_symbol == "—": return
         query = self.current_cik if self.current_cik else self.current_symbol
         safe_query = url_quote(str(query), safe="")
-        url = f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={safe_query}&type=S-3&dateb=&owner=exclude&count=10"
+        url = f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={safe_query}&type={self._current_shelf or 'S-3'}&dateb=&owner=exclude&count=10"
         self._safe_open_url(url)
 
     def open_sec_recent(self, event=None):
@@ -10975,6 +11343,7 @@ class ScannerApp(tk.Tk):
         self._pending_maximized = False
         self._pending_col_widths: dict = {}
         self._pending_finviz_min_interval: float = MIN_SCRAPE_INTERVAL
+        self._pending_live_refresh_min: int = LIVE_REFRESH_MIN_DEFAULT
         # Float coloration — cutoff (shares) + the two colors. Colors
         # default to "" meaning "follow the theme's green/red", so the
         # baseline look is unchanged for users who never open Settings.
@@ -11089,6 +11458,11 @@ class ScannerApp(tk.Tk):
             fz = data.get("finviz_min_interval")
             if isinstance(fz, (int, float)) and 0.1 <= fz <= 10.0:
                 self._pending_finviz_min_interval = float(fz)
+            lrm = data.get("live_refresh_min")
+            if (isinstance(lrm, int) and not isinstance(lrm, bool)
+                    and LIVE_REFRESH_MIN_RANGE[0] <= lrm
+                    <= LIVE_REFRESH_MIN_RANGE[1]):
+                self._pending_live_refresh_min = lrm
             # Float coloration: cutoff stored in raw shares; clamp to the
             # same range (in millions) the dialog enforces.
             flt = data.get("float_low_threshold")
@@ -11259,6 +11633,7 @@ class ScannerApp(tk.Tk):
                 "watch_mode": self.watch_mode.get(),
                 "column_widths": col_widths,
                 "finviz_min_interval": float(self.fetcher.finviz_min_interval),
+                "live_refresh_min": int(self.live_refresh_min),
                 "float_low_threshold": float(self.fetcher.float_low_threshold),
                 "float_low_color": str(getattr(self, "float_low_color", "") or ""),
                 "float_high_color": str(getattr(self, "float_high_color", "") or ""),

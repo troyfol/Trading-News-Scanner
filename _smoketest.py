@@ -3040,7 +3040,7 @@ def test_edgar_gapfill_emits_no_duplicate_bars():
 
         app.fetcher.list_earnings_filings = lambda cik: list(filings)
         app.fetcher.fetch_finviz_earnings = lambda sym: []   # skip Pass 4
-        app._xbrl_get_or_fetch = lambda cik_padded, ua: {"stub": True}
+        app._xbrl_get_or_fetch = lambda cik_padded, ua, **_: {"stub": True}
         mod.HistoricalLookup.filing_period = staticmethod(
             lambda facts, accn, *_: ("2026-01-01", "2026-04-04"))
         mod.HistoricalLookup._find_fact_by_period = staticmethod(
@@ -3357,10 +3357,309 @@ def test_chart_fills_missing_q4_from_finviz():
     print("interior Q4 fill OK")
 
 
+def _subs(forms, dates, files=()):
+    """A minimal SEC submissions payload."""
+    n = len(forms)
+    return {"filings": {
+        "recent": {"form": list(forms), "filingDate": list(dates),
+                   "accessionNumber": ["a%d" % i for i in range(n)],
+                   "reportDate": [""] * n},
+        "files": list(files)}}
+
+
+def _days_ago(n):
+    from datetime import datetime, timedelta
+    return (datetime.now().date() - timedelta(days=n)).isoformat()
+
+
+def _item(date, time_, head, source="PRNew", url=None):
+    return {"date": date, "time": time_, "age": "", "headline": head,
+            "url": url or "https://example.test/" + head.replace(" ", "-"),
+            "source": source, "is_today": False}
+
+
+def _pump(app, until, timeout=5.0):
+    """Run the REAL main loop until ``until()`` or the timeout. Not
+    update(): tkinter refuses after() from a worker thread unless
+    mainloop() itself is running."""
+    import time
+    end = time.time() + timeout
+    done = []
+
+    def check():
+        if until():
+            done.append(True)
+        if done or time.time() > end:
+            app.quit()
+        else:
+            app.after(10, check)
+    app.after(0, check)
+    app.mainloop()
+    return bool(done)
+
+
+def test_sec_answers_expire_and_refresh_asks_again():
+    """#3: a shelf filed after the first look must become visible."""
+    _hr("SEC cache expires; refresh bypasses it")
+    import scan_sec as mod
+    state = {"n": _subs(["10-Q"], [_days_ago(60)])}
+    f = _offline_fetcher(lambda url: _FakeResp(200, state["n"]))
+    try:
+        assert f.scrape_sec_data("X", "123")[:2] == (False, 2)
+        f.scrape_sec_data("X", "123")
+        assert len(f.session.calls) == 1, "a repeat visit should be cached"
+        state["n"] = _subs(["S-3", "10-Q"], [_days_ago(0), _days_ago(60)])
+        # the refresh button's path
+        f.invalidate("X", "123")
+        shelf, recent, _e = f.scrape_sec_data("X", "123")
+        assert shelf and recent == 0, (
+            f"new S-3 still not visible after a refresh: {shelf!r}/{recent!r}")
+        # and by itself once the entry is old enough
+        state["n"] = _subs(["10-Q"], [_days_ago(60)])
+        k = "0000000123"
+        ts, data = f._submissions_cache[k]
+        f._submissions_cache[k] = (ts - f._SUBMISSIONS_TTL - 1, data)
+        assert f.scrape_sec_data("X", "123")[0] is False, "entry never expired"
+        # the Finviz earnings page has a lifetime too
+        pages = []
+        f.session.get = lambda url, **kw: (pages.append(url) or _FakeResp(
+            200, b'"earningsData":[{"epsActual":1,"earningsDate":"2026-11-01",'
+                 b'"fiscalEndDate":"2026-09-30"}]'))
+        f.fetch_finviz_earnings("X"); f.fetch_finviz_earnings("X")
+        assert len(pages) == 1
+        f.invalidate("X", "123"); f.fetch_finviz_earnings("X")
+        assert len(pages) == 2, "refresh did not reach the earnings page"
+    finally:
+        f.close()
+    # Past filings may come from an expired copy; "filed today?" may not.
+    f = _offline_fetcher(lambda url: _FakeResp(503))
+    try:
+        import time
+        f._submissions_cache["0000000123"] = (
+            time.monotonic() - 9999,
+            _subs(["10-Q"], [_days_ago(60)]))
+        assert len(f.list_earnings_filings("123")) == 1
+        assert f.scrape_sec_data("X", "123")[0] is None
+        assert f.sec_status == "ERR"
+    finally:
+        f.close()
+    print("SEC freshness OK")
+
+
+def test_shelf_unknown_page_and_f3():
+    """#5 + #6: an unread history page is 'unknown', and F-3 is a shelf."""
+    _hr("shelf: unread page is unknown, F-3 counts")
+    page = {"name": "CIK0000000123-submissions-001.json",
+            "filingTo": _days_ago(100)}
+    for status, body, want in (
+            (503, b"", None),
+            (200, {"form": ["10-Q"], "filingDate": [_days_ago(200)]}, False),
+            (200, {"form": ["S-3"], "filingDate": [_days_ago(200)]}, "S-3")):
+        f = _offline_fetcher(lambda url: (
+            _FakeResp(status, body) if "submissions-001" in url
+            else _FakeResp(200, _subs(["10-Q"], [_days_ago(60)], [page]))))
+        try:
+            got = f.scrape_sec_data("X", "123")[0]
+            assert got == want and (got is None) == (want is None), (
+                f"older page HTTP {status}: shelf={got!r}, expected {want!r}")
+        finally:
+            f.close()
+    for form, want in (("F-3", "F-3"), ("F-3ASR", "F-3"), ("S-3/A", "S-3"),
+                       ("6-K", False), (None, False)):
+        f = _offline_fetcher(lambda url: _FakeResp(
+            200, _subs([form], [_days_ago(60)])))
+        try:
+            assert f.scrape_sec_data("X", "123")[0] == want, form
+        finally:
+            f.close()
+    with _offline_app() as app:
+        opened = []
+        app._safe_open_url = opened.append
+        app.current_symbol, app.current_cik = "X", "123"
+        app.update_full_data("X", {}, [], "F-3", 2, None)
+        assert "YES" in app.lbl_shelf["text"]
+        app.open_sec_shelf_link()
+        assert "type=F-3" in opened[0], opened
+    print("shelf states OK")
+
+
+def test_finviz_page_without_data_is_an_error():
+    """#15 + half of #9: a block page is red, and one news row without a
+    link doesn't sink the page."""
+    _hr("finviz: block page is ERR, href-less row survives")
+    f = _offline_fetcher(lambda url: _FakeResp(
+        200, b"<html><title>Just a moment...</title>challenge</html>"))
+    try:
+        meta, items = f.scrape_finviz("ZZZ")
+        assert f.finviz_status == "ERR" and not meta["fetch_ok"], (
+            "a bot-challenge page left the Finviz light green")
+    finally:
+        f.close()
+    page = (b'<html><title>ZZZ - Zed Inc Stock Price</title>'
+            b'<table class="snapshot-table2"><tr><td>Market Cap</td>'
+            b'<td>1.50B</td></tr></table><table id="news-table">'
+            b'<tr><td>Today 09:00AM</td><td><a>No link</a></td></tr>'
+            b'<tr><td>09:05AM</td><td><a href="https://x.test/">Two</a></td>'
+            b'</tr></table></html>')
+    f = _offline_fetcher(lambda url: _FakeResp(200, page))
+    try:
+        meta, items = f.scrape_finviz("ZZZ")
+        assert f.finviz_status == "OK" and meta["mcap"] == "1.50B"
+        assert [i["url"] for i in items] == ["", "https://x.test/"]
+    finally:
+        f.close()
+    print("finviz page check OK")
+
+
+def test_one_failed_source_does_not_wipe_the_other():
+    """#9: each source stands alone, and a failed re-check keeps the last
+    good values and says which source failed."""
+    _hr("partial failure keeps the other source and the last good data")
+    good = {"mcap": "1.50B", "short": "4%", "fetch_ok": True}
+    news = [_item(_days_ago(0), "09:00AM", "ZZZ news", "Finviz")]
+    with _offline_app() as app:
+        app.var_all.set(True)
+        fx = app.fetcher
+
+        def boom(*a):
+            raise KeyError("href")
+        fx.get_wires = lambda s: []
+
+        def load(fv, sec, manual=False):
+            fx.scrape_finviz, fx.scrape_sec_data = fv, sec
+            app._data_symbol_before = app.lbl_last_refresh["text"]
+            app.lbl_last_refresh.config(text="")
+            if manual:
+                fx.rss_worker.fetch_feeds = lambda **k: ([], False)
+                fx.rss_worker.merge_into_cache = lambda i: []
+                app._do_manual_refresh("ZZZ", app._fetch_gen, "123")
+            else:
+                app.bg_fetch("ZZZ", app._fetch_gen, "123")
+            assert _pump(app, lambda: app.lbl_last_refresh["text"]), "no paint"
+        app.current_symbol, app.current_cik = "ZZZ", "123"
+        # first fetch: Finviz breaks, SEC answers
+        load(boom, lambda s, c: ("S-3", 0, None))
+        assert "YES" in app.lbl_shelf["text"], (
+            "a Finviz failure discarded SEC's answer")
+        assert "Finviz failed" in app.lbl_last_refresh["text"]
+        # both good
+        load(lambda s: (dict(good), list(news)), lambda s, c: ("S-3", 0, None))
+        assert "1.50B" in app.lbl_mcap["text"]
+        assert "failed" not in app.lbl_last_refresh["text"]
+        # manual refresh where everything fails: nothing is blanked
+        load(lambda s: ({"fetch_ok": False}, []),
+             lambda s, c: (None, None, None), manual=True)
+        assert "1.50B" in app.lbl_mcap["text"], "good market cap was blanked"
+        assert "YES" in app.lbl_shelf["text"], "good shelf answer was blanked"
+        assert len(app.tree.get_children()) == 1, "good news was blanked"
+        assert "FAILED" in app.lbl_last_refresh["text"], (
+            "a refresh that got nothing still claimed a fresh time")
+    print("partial failure OK")
+
+
+def test_old_ticker_data_goes_with_its_name():
+    """#9: nothing of the previous company may be read under the new one."""
+    _hr("ticker switch drops the previous ticker's data")
+    with _offline_app() as app:
+        app.fetcher.submit = lambda *a: (_ for _ in ()).throw(RuntimeError())
+        app.current_symbol = "OLD"
+        app.update_full_data("OLD", {"mcap": "9.99B", "earnings": "Jan 05",
+                                     "fetch_ok": True}, [], "S-3", 0, None)
+        app.change_symbol("NEW", None)
+        assert app.current_meta == {}, (
+            "the previous ticker's Finviz data is still readable")
+        app._render_mcap_label()
+        assert app.lbl_mcap["text"] == ""
+    print("ticker switch OK")
+
+
+def test_ticker_on_screen_updates_itself():
+    """#4: new wires appear without a click, keeping scroll + selection,
+    and Finviz/SEC are re-checked on the configured interval."""
+    _hr("live updates for the ticker on screen")
+    today = _days_ago(0)
+    with _offline_app({"live_refresh_min": 7}) as app:
+        assert app.live_refresh_min == 7, "setting not loaded"
+        app.var_all.set(True)
+        app.geometry("700x420"); app.deiconify(); app.update()
+        rw = app.fetcher.rss_worker
+        rw._items_loaded = True
+        rw._items_mirror = [
+            _item(today, "0%d:%02dAM" % (h, m), "ZZZ story %d-%d" % (h, m))
+            for h in (7, 8, 9) for m in range(0, 60, 2)]
+        app.current_symbol, app.current_cik = "ZZZ", "123"
+        app.update_full_data("ZZZ", {}, [], None, None, None)
+        n = len(app.tree.get_children())
+        assert n == 90, n
+        # scroll to the middle, select a row
+        app.tree.yview_moveto(0.5); app.update()
+        sel = app.tree.get_children()[50]
+        app.tree.selection_set(sel)
+        picked = app.tree.set(sel, "headline")
+        top = app.tree.set(app.tree.get_children()[
+            round(app.tree.yview()[0] * n)], "headline")
+        rw.merge_into_cache([_item(today, "09:59AM", "ZZZ just in")])
+        app._live_tick()
+        assert _pump(app, lambda: len(app.tree.get_children()) == n + 1), (
+            "a new headline never reached the screen")
+        heads = [app.tree.set(i, "headline") for i in app.tree.get_children()]
+        assert heads[0] == "ZZZ just in", heads[:2]
+        assert app.tree.set(app.tree.selection()[0], "headline") == picked
+        now_top = heads[round(app.tree.yview()[0] * (n + 1))]
+        assert now_top == top, f"list jumped: {top!r} -> {now_top!r}"
+        # timed Finviz/SEC re-check
+        calls = []
+        app.bg_fetch = lambda *a, **k: calls.append((a, k))
+        app._live_tick()
+        assert not calls, "re-checked before the interval elapsed"
+        app._last_fetch_mono -= 7 * 60 + 1
+        app._live_tick()
+        assert _pump(app, lambda: calls), "the timed re-check never ran"
+        assert calls[0][1].get("live") is True
+        # a job that never reports back must not block the next one forever
+        app._live_wires_busy = app._live_fetch_busy = (
+            __import__("time").monotonic() - app._LIVE_JOB_MAX_SEC - 1)
+        app._last_fetch_mono -= 99999; calls.clear()
+        app._live_tick()
+        assert _pump(app, lambda: calls), "a lost job stopped live updates"
+        app.live_refresh_min = 0
+        app._last_fetch_mono -= 99999; calls.clear()
+        app._live_fetch_busy = 0.0
+        app._live_tick(); _pump(app, lambda: calls, 0.3)
+        assert not calls, "0 must switch the re-check off"
+    print("live updates OK")
+
+
+def test_feed_is_newest_first():
+    """#11: one chronological feed, not wires followed by Finviz."""
+    _hr("merged feed is newest first")
+    with _offline_app() as app:
+        app.var_all.set(True)
+        app.current_symbol = "ZZZ"
+        d0, d1, d2 = _days_ago(0), _days_ago(1), _days_ago(2)
+        app.update_full_data(
+            "ZZZ", {}, [_item(d0, "10:05AM", "c", "Finviz"),
+                        _item(d1, "12:30PM", "b", "Finviz")],
+            None, None, None,
+            precomputed_wires=[_item(d2, "09:00AM", "a"),
+                               _item(d0, "01:15PM", "d"),
+                               _item(d1, "", "no time")])
+        got = [app.tree.set(i, "headline") for i in app.tree.get_children()]
+        assert got == ["d", "c", "b", "no time", "a"], got
+    print("feed order OK")
+
+
 V260_TESTS = [
     test_edgar_yoy_uses_the_quarter_only,
     test_edgar_yoy_needs_the_displayed_quarter,
     test_chart_fills_missing_q4_from_finviz,
+    test_sec_answers_expire_and_refresh_asks_again,
+    test_shelf_unknown_page_and_f3,
+    test_finviz_page_without_data_is_an_error,
+    test_one_failed_source_does_not_wipe_the_other,
+    test_old_ticker_data_goes_with_its_name,
+    test_ticker_on_screen_updates_itself,
+    test_feed_is_newest_first,
 ]
 
 
