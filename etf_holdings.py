@@ -227,10 +227,15 @@ class EtfHoldings:
             }
 
     def replace(self, profiles: dict, *, source: str = "",
-                errors: Optional[list] = None) -> None:
+                errors: Optional[list] = None,
+                nothing_fetched: bool = False) -> None:
         """Atomically replace the profiles map (called by the scraper) and
         persist. Refuses to overwrite good data with an empty scrape that
-        also reported errors (same floor as EtfMap.replace)."""
+        also reported errors (same floor as EtfMap.replace).
+
+        ``nothing_fetched``: every fund failed and ``profiles`` is only the
+        previous map handed back. The errors are recorded but the date and
+        the .bak of the last real refresh are kept."""
         normalized = self._normalize_profiles(profiles)
         errors = list(errors or [])
         payload = {
@@ -243,7 +248,10 @@ class EtfHoldings:
         with self._lock:
             if not normalized and errors:
                 return
-            self._backup_existing(self._path)
+            if nothing_fetched:
+                payload["refreshed_at"] = self._refreshed_at
+            else:
+                self._backup_existing(self._path)
             self._write_atomic(self._path, payload)
             self._apply(payload)
 

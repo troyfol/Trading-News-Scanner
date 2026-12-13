@@ -3843,7 +3843,235 @@ def test_wire_loop_survives_and_dots_age():
     print("wire loop OK")
 
 
+def test_historical_lookup_shows_every_filing():
+    """#13 + #14: renamed ownership forms are searched under both names,
+    and filings are told apart by accession number, not by title."""
+    _hr("historical lookup: 13D/G aliases, one row per filing")
+    import json
+    import scan_sec as mod
+    ex = mod._expand_edgar_forms("8-K, SC 13D,SCHEDULE 13G")
+    assert ex.split(",") == ["8-K", "SC 13D", "SCHEDULE 13D",
+                             "SCHEDULE 13G", "SC 13G"], ex
+    assert "F-3" in mod.DEFAULT_HISTORICAL_FORMS.split(",")
+
+    def hit(n, form, ftype, who=None, desc=None):
+        names, ciks = ["NVIDIA CORP  (CIK 0001045810)"], ["0001045810"]
+        if who:
+            names.insert(0, who + "  (CIK 0000000009)")
+            ciks.insert(0, "0000000009")
+        adsh = "0000000001-26-%06d" % n
+        return {"_id": adsh + ":" + ftype.replace(" ", "") + ".htm",
+                "_source": {"adsh": adsh, "form": form, "file_type": ftype,
+                            "file_description": desc, "file_date": "2026-09-18",
+                            "display_names": names, "ciks": ciks, "items": []}}
+    hits = [hit(1, "4", "4", "HUANG JEN HSUN", "FORM 4"),
+            hit(2, "4", "4", "Kress Colette", "FORM 4"),
+            hit(3, "4", "4", "Kress Colette", "FORM 4"),   # a second filing
+            hit(4, "8-K", "EX-99.1", desc="PRESS RELEASE"),
+            hit(4, "8-K", "8-K", desc="8-K")]
+    asked = []
+
+    def get(url, params=None, **k):
+        asked.append(params)
+        return _FakeResp(200, {"hits": {"hits": hits}})
+    real = mod.requests.get
+    mod.requests.get = get
+    try:
+        rows, err = mod.HistoricalLookup.edgar_fulltext(
+            "0001045810", "2026-09-18", "4,8-K,SC 13D", "ua")
+    finally:
+        mod.requests.get = real
+    assert not err and "SCHEDULE 13D" in asked[0]["forms"]
+    assert len(rows) == 4, [r["title"] for r in rows]
+    assert rows[0]["title"] == "FORM 4 — HUANG JEN HSUN", rows[0]["title"]
+    assert rows[3]["title"] == "8-K" and rows[3]["url"].endswith("8-K.htm"), (
+        "the exhibit was shown instead of the filing")
+    with _offline_app({"historical_forms":
+                       mod._OLD_DEFAULT_HISTORICAL_FORMS[1]}) as app:
+        assert app.historical_forms == mod.DEFAULT_HISTORICAL_FORMS
+        app.current_symbol = "NVDA"
+        app.historical_active = True
+        app._kickoff_edgar_enrichment = lambda *a: None
+        app._apply_historical_tree_columns()
+        same = [dict(r, title="FORM 4") for r in rows]
+        news = [{"source": "wires", "when": "2026-09-18", "type": "PRNew",
+                 "title": "NVDA news", "url": "", "extra": {}}] * 2
+        app._finish_historical_lookup(app._historical_gen, "NVDA",
+                                      "2026-09-18", [], "", same, "", news)
+        assert len(app.historical_results) == 5, (
+            f"{len(app.historical_results)} rows; expected 4 filings + 1 story")
+    print("historical lookup OK")
+
+
+def test_total_etf_failure_keeps_the_old_date():
+    """#12: a refresh that fetched nothing must not look like a fresh one."""
+    _hr("ETF maps keep their date when nothing was fetched")
+    import etf_map as em
+    import etf_holdings as eh
+    import etf_scraper as es
+    td = Path(tempfile.mkdtemp(prefix="tns_test_"))
+    m = em.EtfMap(path=td / "m.json")
+    m.replace({"TSLA": [{"ticker": "TSLL", "issuer": "Direxion", "mult": 2.0}]},
+              issuers_scraped=["Direxion"], errors=[])
+    m._refreshed_at = "2026-01-01T00:00:00+00:00"
+    before = (td / "m.json").read_bytes()
+
+    def down(*a, **k):
+        raise RuntimeError("HTTP 403")
+    names = ("scrape_direxion", "scrape_graniteshares", "scrape_trex",
+             "scrape_tradr", "scrape_defiance", "fetch_stockanalysis_holdings")
+    saved = {n: getattr(es, n) for n in names}
+    try:
+        for n in names:
+            setattr(es, n, down)
+        fwd, ok, errs = es.scrape_all(lambda s: None,
+                                      existing_forward=m.snapshot_forward())
+        m.replace(fwd, issuers_scraped=ok, errors=errs)
+        h = eh.EtfHoldings(path=td / "h.json")
+        uni = {"XLK": None}
+        h.replace({"XLK": {"holdings": [{"ticker": "NVDA"}, {"ticker": "MSFT"}]}})
+        h._refreshed_at = "2026-01-01T00:00:00+00:00"
+        prof, herrs = es.scrape_etf_holdings(
+            lambda s: None, existing_profiles=h.snapshot_profiles(),
+            universe=uni, pace=0)
+        assert herrs[0].startswith(es.HOLDINGS_TOTAL_FAILURE)
+        h.replace(prof, errors=herrs, nothing_fetched=True)
+    finally:
+        for n, v in saved.items():
+            setattr(es, n, v)
+    for obj in (m, h):
+        hp = obj.health()
+        assert hp["refreshed_at"].startswith("2026-01-01"), (
+            f"{type(obj).__name__}: a total failure was stamped "
+            f"{hp['refreshed_at']}")
+        assert hp["errors"], "the failure left no trace"
+    assert m.get_etfs_for("TSLA") and h.is_etf("XLK"), "data was lost"
+    assert not (td / "m.json.bak").exists() or (
+        (td / "m.json.bak").read_bytes() != before), "the .bak was overwritten"
+    # the date survives a restart too
+    assert em.EtfMap(path=td / "m.json").health()["refreshed_at"].startswith("2026-01-01")
+    print("ETF total failure OK")
+
+
+def test_nonfinite_and_impossible_values_never_render():
+    """#16: nan market cap isn't Mega, and the chart drops rows whose
+    period ends after their report date."""
+    _hr("non-finite market cap, impossible chart rows")
+    import pandas as pd
+    import scan_sec as mod
+    for bad in ("nan", "inf", "-inf", "nanB", "-", ""):
+        assert mod._mcap_tier(mod._parse_mcap_dollars(bad)) is None, bad
+    assert mod._parse_mcap_dollars("1.50B") == 1.5e9
+    with _offline_app() as app:
+        app.current_symbol = "Z"
+        for bad in ("nan", "-"):
+            app.current_meta = {"mcap": bad}
+            app._render_mcap_label()
+            assert app.lbl_mcap["text"] == "", app.lbl_mcap["text"]
+        p = Path(mod.SETTINGS_FILE).parent / "x.parquet"
+        p.write_bytes(b"x")
+        app.earnings_db_path = str(p)
+        app._earnings_db_full_cache = pd.DataFrame({
+            "ticker": ["Z", "Z"],
+            "period_ending": pd.to_datetime(["2026-06-01", "2027-03-01"]),
+            "report_date": pd.to_datetime(["2026-08-01", "2026-11-01"]),
+            "yoy_eps_pct": [5.0, 999.0]})
+        df = app._load_earnings_history("Z", str(p))
+        assert list(df["yoy_eps_pct"]) == [5.0], (
+            "the chart kept a quarter that ended after it was reported")
+    print("non-finite / impossible values OK")
+
+
+def test_chart_has_no_phantom_quarter():
+    """#17: Finviz dating the same report a day later is not a new quarter."""
+    _hr("no phantom quarter from a one-day date difference")
+    import pandas as pd
+    import scan_sec as mod
+    T = pd.Timestamp
+    d = pd.DataFrame([
+        {"_anchor": T("2026-06-01"), "period_ending": T("2026-06-01"),
+         "report_date": T("2026-08-05")},
+        {"_anchor": T("2026-09-01"), "period_ending": T("2026-09-01"),
+         "report_date": T("2026-11-04")}])
+    for ne, extra in (("2026-11-03", 0), ("2026-11-05", 0), ("2026-11-10", 0),
+                      ("2027-02-03", 1)):
+        out, _gap, fut = mod.ScannerApp._expand_with_gaps(d, T(ne))
+        assert len(out) == 2 + extra and len(fut) == extra, (
+            f"Finviz {ne}: {len(out) - 2} extra column(s), expected {extra}")
+    print("no phantom quarter OK")
+
+
+def _walk(w):
+    yield w
+    for ch in w.winfo_children():
+        yield from _walk(ch)
+
+
+def test_dialogs_fit_the_screen_and_save_is_all_or_nothing():
+    """#18: Save stays reachable on a small screen, and an invalid field
+    applies nothing at all."""
+    _hr("dialogs fit; invalid settings apply nothing")
+    import tkinter as tk
+    with _offline_app() as app:
+        app.geometry("700x420+0+0"); app.deiconify(); app.update()
+
+        def dialog():
+            app.update_idletasks()
+            return [w for w in app.winfo_children()
+                    if w.winfo_class() == "Toplevel"][-1]
+
+        def button(d, text):
+            return next(w for w in _walk(d) if w.winfo_class() == "Button"
+                        and w.cget("text") == text)
+        for screen, font in ((1032, 10), (1032, 16), (700, 9)):
+            app._work_area_height = lambda s=screen: s
+            app.base_font_size = font
+            app.open_settings_dialog()
+            d = dialog(); d.update()
+            assert d.winfo_height() <= screen, (
+                f"font {font}: dialog is {d.winfo_height()} px on {screen}")
+            b = button(d, "Save")
+            assert (b.winfo_rooty() + b.winfo_height()
+                    <= d.winfo_rooty() + d.winfo_height()), "Save is cut off"
+            d.destroy()
+        rows = [{"etf": "E%02d" % i, "mult": None, "weight": 1.0,
+                 "sector_label": "Tech"} for i in range(60)]
+        app._show_etf_holders_popup("NVDA", rows)
+        d = dialog(); d.update()
+        assert d.winfo_height() <= 700, d.winfo_height()
+        assert button(d, "Close").winfo_ismapped()
+        d.destroy()
+        # an invalid LATER field must leave the earlier ones unapplied
+        app._work_area_height = lambda: 1032
+        app.base_font_size = 10
+        app.open_settings_dialog()
+        d = dialog()
+        entries = [w for w in _walk(d) if w.winfo_class() == "Entry"]
+        app.fetcher.finviz_min_interval = 1.0
+        app.earnings_chart_years, app.historical_polygon_max_tickers = 5, 5
+        first = entries[0]
+        assert first.get() == "1.00", first.get()
+        first.delete(0, "end"); first.insert(0, "2.5")
+        polygon = next(w for w in entries if w.master is not None
+                       and w.grid_info().get("row") == 15)
+        polygon.delete(0, "end"); polygon.insert(0, "abc")
+        button(d, "Save").invoke()
+        assert d.winfo_exists(), "an invalid form closed the dialog"
+        assert app.fetcher.finviz_min_interval == 1.0, (
+            "the first field went live although the dialog refused to save")
+        polygon.delete(0, "end"); polygon.insert(0, "3")
+        button(d, "Save").invoke()
+        assert app.fetcher.finviz_min_interval == 2.5
+        assert app.historical_polygon_max_tickers == 3
+    print("dialogs OK")
+
+
 V260_TESTS = [
+    test_historical_lookup_shows_every_filing,
+    test_total_etf_failure_keeps_the_old_date,
+    test_nonfinite_and_impossible_values_never_render,
+    test_chart_has_no_phantom_quarter,
+    test_dialogs_fit_the_screen_and_save_is_all_or_nothing,
     test_wire_cache_keeps_a_week,
     test_wire_loop_survives_and_dots_age,
     test_class_shares_have_one_spelling,

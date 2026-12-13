@@ -213,6 +213,11 @@ class EtfMap:
     ) -> None:
         """Atomically replace the map (called by the scraper) and persist."""
         normalized = self._normalize_forward(forward)
+        # Every issuer failed: ``forward`` is then just the previous map
+        # handed back. Record the errors, but keep the date (and the .bak)
+        # of the last refresh that fetched something. Stamping today on
+        # untouched data made a stale map look fresh.
+        nothing_fetched = bool(errors) and not issuers_scraped
         payload = {
             "schema_version": 1,
             "refreshed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -230,7 +235,11 @@ class EtfMap:
             # Back up the current good file before overwriting. The atomic
             # write can't *corrupt*, but it can cleanly replace good data
             # with a worse (smaller) scrape; the .bak makes that reversible.
-            self._backup_existing(self._path)
+            if nothing_fetched:
+                payload["refreshed_at"] = self._refreshed_at
+                payload["issuers_scraped"] = list(self._issuers_scraped)
+            else:
+                self._backup_existing(self._path)
             self._write_atomic(self._path, payload)
             self._apply(payload)
 

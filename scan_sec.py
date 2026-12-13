@@ -325,9 +325,12 @@ def _parse_mcap_dollars(text):
     elif clean.endswith("M"): mult, clean = 1_000_000, clean[:-1]
     elif clean.endswith("K"): mult, clean = 1_000, clean[:-1]
     try:
-        return float(clean) * mult
+        value = float(clean) * mult
     except (ValueError, TypeError):
         return None
+    # float() accepts "nan" and "inf"; NaN is below no cutoff, so it fell
+    # through every tier and was painted Mega.
+    return value if math.isfinite(value) else None
 
 
 def _mcap_tier(dollars, bounds=None):
@@ -2808,7 +2811,32 @@ class WatchThread:
 # (8-K/6-K materials, dilution-related S-1/S-3/424B*, insider Form 4,
 # activist 13D/G, late-filing notices). User can tune this in Settings.
 DEFAULT_HISTORICAL_FORMS = ("10-K,10-Q,8-K,6-K,424B2,424B3,424B5,"
-                             "S-1,S-3,4,SC 13D,SC 13G,NT 10-K,NT 10-Q")
+                             "S-1,S-3,F-3,4,SC 13D,SC 13G,NT 10-K,NT 10-Q")
+# Earlier defaults. A settings file still holding one of these was never
+# customized, so load_settings moves it to the current default.
+_OLD_DEFAULT_HISTORICAL_FORMS = (
+    "8-K,6-K,424B2,424B3,424B5,S-1,S-3,4,SC 13D,SC 13G,NT 10-K,NT 10-Q",
+    "10-K,10-Q,8-K,6-K,424B2,424B3,424B5,"
+    "S-1,S-3,4,SC 13D,SC 13G,NT 10-K,NT 10-Q",
+)
+# SEC renamed the ownership forms when they went to structured data in
+# December 2024. Filings carry whichever name was current when they were
+# filed, and full-text search matches the name literally, so ask for both.
+_EDGAR_FORM_ALIASES = {"SC 13D": "SCHEDULE 13D", "SC 13G": "SCHEDULE 13G"}
+
+
+def _expand_edgar_forms(forms):
+    """Comma-separated form list with renamed forms under both names."""
+    pairs = dict(_EDGAR_FORM_ALIASES)
+    pairs.update({new: old for old, new in _EDGAR_FORM_ALIASES.items()})
+    out = []
+    for f in (x.strip() for x in str(forms or "").split(",")):
+        for name in (f, pairs.get(f.upper())):
+            if name and name not in out:
+                out.append(name)
+    return ",".join(out)
+
+
 # NOTE: amendment forms (10-K/A, 8-K/A, etc.) are deliberately omitted
 # from the default. EDGAR's full-text-search forms parameter does not
 # accept slashes — passing '10-K/A' returns 0 hits regardless of URL
@@ -3044,7 +3072,7 @@ class HistoricalLookup:
             "dateRange": "custom",
             "startdt": start,
             "enddt": end,
-            "forms": forms,
+            "forms": _expand_edgar_forms(forms),
             "ciks": str(cik_padded).zfill(10),
             "size": 100,
         }
@@ -3067,6 +3095,8 @@ class HistoricalLookup:
             return [], "bad_json"
         hits = ((payload.get("hits") or {}).get("hits") or [])
         results = []
+        by_filing = {}      # accession -> (index in results, is main doc)
+        own_cik = str(cik_padded).zfill(10)
         # Strip leading zeros for the Archives URL — EDGAR's submissions
         # endpoint wants padded CIKs, but /Archives/edgar/data/ wants the
         # unpadded integer. Both are required (per the markdown).
@@ -3103,7 +3133,30 @@ class HistoricalLookup:
             title = descr or form_str
             if items:
                 title = f"{title}  [{','.join(items)}]"
+            # Who filed it, when that isn't the company itself: the insider
+            # on a Form 4, the holder on a 13D/G. Without the name a day of
+            # insider filings is a stack of identical "FORM 4" rows.
+            others = [str(n).split("  (")[0].strip()
+                      for n, c in zip(src.get("display_names") or [],
+                                      src.get("ciks") or [])
+                      if str(c).zfill(10) != own_cik]
+            if others:
+                title += " — " + ", ".join(others[:2])
+                if len(others) > 2:
+                    title += f" +{len(others) - 2}"
             when_str = file_date
+            # One row per FILING. The index also returns a filing's
+            # exhibits as separate hits; keep the main document's.
+            is_main = (src.get("file_type") or "") == form_str
+            if adsh and adsh in by_filing:
+                at, had_main = by_filing[adsh]
+                if had_main or not is_main:
+                    continue
+                results[at]["title"], results[at]["url"] = title, url
+                by_filing[adsh] = (at, True)
+                continue
+            if adsh:
+                by_filing[adsh] = (len(results), is_main)
             results.append({
                 "source": "edgar",
                 "when": when_str,
@@ -4279,6 +4332,76 @@ class ScannerApp(tk.Tk):
         self.apply_theme()
         self.refresh_ui()
 
+    def _work_area_height(self):
+        """Usable height of the monitor the main window is on (taskbar
+        excluded). Monitors differ, so not just the primary's height."""
+        try:
+            import win32api
+            mon = win32api.MonitorFromWindow(self.winfo_id(), 2)  # nearest
+            _l, top, _r, bottom = win32api.GetMonitorInfo(mon)["Work"]
+            return int(bottom - top)
+        except Exception:
+            return int(self.winfo_screenheight()) - 60
+
+    def _scrollable(self, win, padx=12, pady=10):
+        """Give ``win`` a scrolling body above a pinned footer.
+
+        Returns ``(body, foot, fit)``. Build the content in ``body``, the
+        buttons in ``foot``, then call ``fit()`` once: it sizes the window
+        to its content, or to the screen with a scrollbar when the content
+        is taller. Buttons that live in the footer can't end up below the
+        bottom edge of a small screen."""
+        c = self.colors
+        foot = tk.Frame(win, bg=c["BG"])
+        foot.pack(side="bottom", fill="x", padx=padx, pady=(0, pady))
+        area = tk.Frame(win, bg=c["BG"])
+        area.pack(side="top", fill="both", expand=True)
+        canvas = tk.Canvas(area, bg=c["BG"], highlightthickness=0)
+        bar = tk.Scrollbar(area, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(canvas, bg=c["BG"])
+        canvas.create_window((padx, pady), window=body, anchor="nw")
+
+        def overflows():
+            return body.winfo_reqheight() + 2 * pady > canvas.winfo_height()
+
+        def on_wheel(event):
+            if overflows():
+                canvas.yview_scroll(int(-event.delta / 120) or
+                                    (-1 if event.delta > 0 else 1), "units")
+
+        def on_focus(event):
+            # Tabbing to a field outside the visible part scrolls to it.
+            w = event.widget
+            try:
+                if (not str(w).startswith(str(body) + ".")
+                        or not overflows()):
+                    return
+                total = body.winfo_reqheight() + 2 * pady
+                y = w.winfo_rooty() - body.winfo_rooty() + pady
+                top = canvas.canvasy(0)
+                if y < top or y + w.winfo_height() > top + canvas.winfo_height():
+                    canvas.yview_moveto(max(0.0, (y - 40) / total))
+            except (tk.TclError, AttributeError):
+                pass
+
+        def fit():
+            win.update_idletasks()
+            width = body.winfo_reqwidth() + 2 * padx
+            height = body.winfo_reqheight() + 2 * pady
+            # 60 px: title bar and a little air.
+            room = max(200, self._work_area_height()
+                       - foot.winfo_reqheight() - pady - 60)
+            canvas.configure(width=width, height=min(height, room),
+                             scrollregion=(0, 0, width, height))
+            if height > room:
+                bar.pack(side="right", fill="y")
+                win.resizable(False, True)
+            win.bind("<MouseWheel>", on_wheel)
+            win.bind("<FocusIn>", on_focus)
+        return body, foot, fit
+
     def open_settings_dialog(self):
         """Settings window. Edits Finviz throttle + earnings windows
         and colors. Live-applies on Save and immediately re-renders
@@ -4301,8 +4424,9 @@ class ScannerApp(tk.Tk):
         std_bold = ("Segoe UI", self.base_font_size, "bold")
         small = ("Segoe UI", max(7, self.base_font_size - 1))
 
-        wrap = tk.Frame(dlg, bg=c["BG"])
-        wrap.pack(fill="both", expand=True, padx=12, pady=10)
+        # ~1,150 px tall at the default font: more than a 1080p screen has,
+        # and Save sat at the very bottom.
+        wrap, foot, fit_dialog = self._scrollable(dlg)
 
         rng_lo, rng_hi = MIN_SCRAPE_INTERVAL_RANGE
 
@@ -4762,8 +4886,8 @@ class ScannerApp(tk.Tk):
         ).grid(row=1 + len(MCAP_TIER_KEYS), column=1, sticky="w",
                pady=(4, 0))
 
-        err_lbl = tk.Label(wrap, text="", bg=c["BG"], fg=c["TXT_BAD"], font=std)
-        err_lbl.grid(row=35, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        err_lbl = tk.Label(foot, text="", bg=c["BG"], fg=c["TXT_BAD"], font=std)
+        err_lbl.pack(side="left", anchor="w")
 
         def save_and_close():
             # Validate SEC contact (blank is allowed = placeholder/env fallback)
@@ -4850,7 +4974,49 @@ class ScannerApp(tk.Tk):
                 if not self._is_valid_hex_color(val):
                     err_lbl.config(text=f"{label} color must be #RRGGBB")
                     return
-            # Apply
+            # Earnings chart history window. 0 = All (no limit).
+            try:
+                chart_years = int(var_chart_years.get().strip())
+            except ValueError:
+                err_lbl.config(text="History window must be a whole number of years")
+                return
+            if not (EARNINGS_CHART_YEARS_ALL <= chart_years
+                    <= EARNINGS_CHART_YEARS_MAX):
+                err_lbl.config(
+                    text=f"History window must be 0–{EARNINGS_CHART_YEARS_MAX} "
+                         f"(0 = All)")
+                return
+            chart_mode = var_chart_mode.get().strip()
+            if chart_mode not in EARNINGS_CHART_WINDOW_MODES:
+                chart_mode = EARNINGS_CHART_WINDOW_MODE_DEFAULT
+            # Historical lookup tunables.
+            forms_val = var_hist_forms.get().strip() or DEFAULT_HISTORICAL_FORMS
+            try:
+                max_tk = int(var_hist_max_tickers.get().strip())
+            except ValueError:
+                err_lbl.config(text="Polygon max tickers must be an integer")
+                return
+            if not (0 <= max_tk <= 100):
+                err_lbl.config(text="Polygon max tickers must be 0–100")
+                return
+            # ETF map path. Empty string = use default alongside-the-exe
+            # location. If the user typed a non-blank path, push it to
+            # the running EtfMap, which reloads + falls back to the
+            # bundled baseline if the file isn't readable. First, because
+            # it is the one step that can still fail.
+            new_etf_path = var_etf_path.get().strip()
+            if self.etf_map is not None:
+                target = Path(new_etf_path) if new_etf_path else ETF_MAP_DEFAULT_PATH
+                try:
+                    self.etf_map.set_path(target)
+                except Exception as exc:  # noqa: BLE001
+                    err_lbl.config(text=f"ETF map path: {exc}")
+                    return
+            # Everything above only READS the form. Nothing may be applied
+            # before this line, or a typo in a later field leaves half the
+            # dialog live while the user is told it wasn't saved.
+            self.etf_map_custom_path = new_etf_path
+            self._update_etf_label(self.current_symbol)
             self.fetcher.finviz_min_interval = throttle_val
             self.live_refresh_min = live_min_val
             # Float coloration — cutoff (millions -> shares) + colors.
@@ -4871,33 +5037,8 @@ class ScannerApp(tk.Tk):
             # doesn't load. Don't gate Save on file existence so a
             # path entered before the file is generated still saves.
             self.earnings_db_path = var_db_path.get().strip() or DEFAULT_EARNINGS_DB_PATH
-            # Earnings chart history window. 0 = All (no limit).
-            try:
-                chart_years = int(var_chart_years.get().strip())
-            except ValueError:
-                err_lbl.config(text="History window must be a whole number of years")
-                return
-            if not (EARNINGS_CHART_YEARS_ALL <= chart_years
-                    <= EARNINGS_CHART_YEARS_MAX):
-                err_lbl.config(
-                    text=f"History window must be 0–{EARNINGS_CHART_YEARS_MAX} "
-                         f"(0 = All)")
-                return
-            chart_mode = var_chart_mode.get().strip()
-            if chart_mode not in EARNINGS_CHART_WINDOW_MODES:
-                chart_mode = EARNINGS_CHART_WINDOW_MODE_DEFAULT
             self.earnings_chart_years = chart_years
             self.earnings_chart_window_mode = chart_mode
-            # Validate historical lookup tunables.
-            forms_val = var_hist_forms.get().strip() or DEFAULT_HISTORICAL_FORMS
-            try:
-                max_tk = int(var_hist_max_tickers.get().strip())
-            except ValueError:
-                err_lbl.config(text="Polygon max tickers must be an integer")
-                return
-            if not (0 <= max_tk <= 100):
-                err_lbl.config(text="Polygon max tickers must be 0–100")
-                return
             self.historical_forms = forms_val
             self.historical_polygon_max_tickers = max_tk
             # SEC contact — apply to the live UA globals immediately so the
@@ -4905,20 +5046,6 @@ class ScannerApp(tk.Tk):
             self.sec_contact = sec_contact_val
             _set_sec_contact(sec_contact_val
                              or os.environ.get("MS_SEC_CONTACT", "").strip())
-            # ETF map path. Empty string = use default alongside-the-exe
-            # location. If the user typed a non-blank path, push it to
-            # the running EtfMap, which reloads + falls back to the
-            # bundled baseline if the file isn't readable.
-            new_etf_path = var_etf_path.get().strip()
-            self.etf_map_custom_path = new_etf_path
-            if self.etf_map is not None:
-                target = Path(new_etf_path) if new_etf_path else ETF_MAP_DEFAULT_PATH
-                try:
-                    self.etf_map.set_path(target)
-                except Exception as exc:  # noqa: BLE001
-                    err_lbl.config(text=f"ETF map path: {exc}")
-                    return
-                self._update_etf_label(self.current_symbol)
             # Invalidate both earnings caches so the next read goes
             # through to the new path.
             self._earnings_tickers_cache = None
@@ -4982,8 +5109,8 @@ class ScannerApp(tk.Tk):
             })
             dlg.destroy()
 
-        btn_row = tk.Frame(wrap, bg=c["BG"])
-        btn_row.grid(row=36, column=0, columnspan=4, sticky="e", pady=(12, 0))
+        btn_row = tk.Frame(foot, bg=c["BG"])
+        btn_row.pack(side="right", anchor="e")
         tk.Button(btn_row, text="Cancel", command=dlg.destroy, font=std, **btn_conf).pack(
             side="right", padx=(6, 0),
         )
@@ -4991,6 +5118,7 @@ class ScannerApp(tk.Tk):
             side="right",
         )
 
+        fit_dialog()
         ent_throttle.focus_set()
         ent_throttle.select_range(0, "end")
         dlg.bind("<Return>", lambda e: save_and_close())
@@ -7383,6 +7511,10 @@ class ScannerApp(tk.Tk):
         for _dc in ("report_date", "period_ending"):
             if _dc in sub.columns:
                 sub[_dc] = pd.to_datetime(sub[_dc], errors="coerce")
+        # Same rule as the landing row and the historical view.
+        sub = self._drop_impossible_periods(sub)
+        if sub.empty:
+            return None
         # Keep-if-orphan finnhub-proxy filter (chart path only — the
         # landing row + historical view drop proxies their own way).
         # finnhub calendar-quarter placeholders (report_date_proxy=True,
@@ -7633,9 +7765,13 @@ class ScannerApp(tk.Tk):
                 # placeholder — earlier logic used period_ending and
                 # suppressed the placeholder whenever Finnhub's proxy
                 # was the most-recent row.
+                # "Later" needs a margin: Finviz and the parquet can date
+                # the SAME report a day or so apart, and without one that
+                # drew a second, empty quarter beside the real one.
                 place_future = (
                     last_report_date is None
-                    or ne_ts > last_report_date
+                    or (ne_ts - last_report_date).days
+                    >= ScannerApp._SAME_QUARTER_EXCL_DAYS
                 )
                 if place_future:
                     # Walk forward in cadence steps from last_anchor,
@@ -9089,7 +9225,7 @@ class ScannerApp(tk.Tk):
             return
         meta = getattr(self, "current_meta", None) or {}
         mcap = meta.get("mcap")
-        if not mcap:
+        if _parse_mcap_dollars(mcap) is None:   # blank, "-", "nan", junk
             self.lbl_mcap.config(text="")
             return
         col = self.colors["FG"]
@@ -9798,17 +9934,19 @@ class ScannerApp(tk.Tk):
             notes.append("EDGAR: rate limited")
         elif edgar_err:
             notes.append(f"EDGAR error: {edgar_err}")
-        # Dedupe by exact title match — EDGAR full-text occasionally
-        # returns the same filing 10+ times when index shards overlap,
-        # and cross-source dupes (Polygon + wires + EDGAR all pointing
-        # at the same press release) are noise. Walk order = win order;
-        # wires walked first since they're already validated in-app,
-        # then Polygon, then EDGAR. Empty titles bypass the filter.
+        # Dedupe news by exact title: the same press release arrives from
+        # Polygon and the wires. Walk order = win order; wires first since
+        # they're already validated in-app. Empty titles bypass the filter.
+        # EDGAR rows are NOT news: their "title" is mostly just the form
+        # name, so matching on it hid every Form 4 after the first. A
+        # filing is identified by its accession number instead.
         seen_titles = set()
         def _dedupe(rows):
             kept = []
             for r in rows:
                 t = (r.get("title") or "").strip()
+                if r.get("source") == "edgar":
+                    t = (r.get("extra") or {}).get("accession") or ""
                 if not t:
                     kept.append(r)
                     continue
@@ -10939,7 +11077,7 @@ class ScannerApp(tk.Tk):
             # Called from the scraper thread. Marshal onto Tk thread.
             try:
                 win.after(0, _append, line)
-            except tk.TclError:
+            except (tk.TclError, RuntimeError):
                 pass
 
         def worker():
@@ -10961,7 +11099,13 @@ class ScannerApp(tk.Tk):
                 )
             except Exception as exc:  # noqa: BLE001
                 progress_cb(f"FATAL: {exc!r}")
-                win.after(0, lambda: btn_close.config(state="normal"))
+
+                def _enable_close():
+                    try:
+                        btn_close.config(state="normal")
+                    except tk.TclError:
+                        pass
+                self._marshal(_enable_close)
                 return
             # Apply: write JSON via EtfMap.replace, swap the path first
             # if it changed, then refresh the indicator.
@@ -10978,7 +11122,10 @@ class ScannerApp(tk.Tk):
                 self.etf_map_custom_path = (
                     str(target_path) if target_path != ETF_MAP_DEFAULT_PATH else ""
                 )
-                progress_cb(f"Saved. Indicator updated.")
+                progress_cb(
+                    "Saved. Indicator updated." if scraped else
+                    "NOTHING was fetched. The map is unchanged and keeps its "
+                    "previous refresh date; the errors are under Health.")
             except Exception as exc:  # noqa: BLE001
                 progress_cb(f"SAVE ERROR: {exc!r}")
             # --- Multi-holding ETF holdings (stockanalysis.com) ---
@@ -10986,7 +11133,8 @@ class ScannerApp(tk.Tk):
             # one Refresh updates both. Always written to the holdings map's
             # own default path (independent of the single-stock custom path).
             try:
-                from etf_scraper import scrape_etf_holdings
+                from etf_scraper import (scrape_etf_holdings,
+                                         HOLDINGS_TOTAL_FAILURE)
                 progress_cb("")
                 progress_cb("=== Multi-holding ETF holdings ===")
                 existing_profiles = {}
@@ -11009,18 +11157,30 @@ class ScannerApp(tk.Tk):
                 )
                 if self.etf_holdings is None:
                     self.etf_holdings = EtfHoldings()
+                nothing = bool(h_errors) and h_errors[0].startswith(
+                    HOLDINGS_TOTAL_FAILURE)
                 self.etf_holdings.replace(
                     profiles, source="stockanalysis.com", errors=h_errors,
+                    nothing_fetched=nothing,
                 )
-                progress_cb(f"Holdings saved ({len(profiles)} ETFs, "
-                            f"{len(h_errors)} error(s)).")
+                progress_cb(
+                    "Holdings unchanged; previous refresh date kept."
+                    if nothing else
+                    f"Holdings saved ({len(profiles)} ETFs, "
+                    f"{len(h_errors)} error(s)).")
             except Exception as exc:  # noqa: BLE001
                 progress_cb(f"HOLDINGS ERROR: {exc!r}")
             # Repaint the indicator under the new map.
+            # Posted to the app, not to ``win``: the window may have been
+            # closed during the minutes this takes, and then neither the
+            # indicator nor anything else was updated.
             def _finalize():
                 self._update_etf_label(self.current_symbol)
-                btn_close.config(state="normal")
-            win.after(0, _finalize)
+                try:
+                    btn_close.config(state="normal")
+                except tk.TclError:
+                    pass
+            self._marshal(_finalize)
 
         threading.Thread(target=worker, daemon=True).start()
         win.bind("<Escape>", lambda _e: win.destroy() if str(btn_close["state"]) == "normal" else None)
@@ -11100,7 +11260,13 @@ class ScannerApp(tk.Tk):
             _row("Top by ETF count:", top_text)
             issuers_run = ", ".join(info.get("issuers_scraped", [])) or "(none)"
             _row("Last scrape ran:", issuers_run)
-            errs = info.get("errors", [])
+            hold = (self.etf_holdings.health()
+                    if self.etf_holdings is not None else {})
+            if hold:
+                _row("Holdings refreshed:", hold.get("refreshed_at") or "(never)")
+                _row("Holdings ETFs:", str(hold.get("total_etfs", 0)))
+            errs = list(info.get("errors", [])) + [
+                f"holdings: {e}" for e in (hold.get("errors") or [])[:5]]
             if errs:
                 tk.Label(
                     wrap, text="Errors:", font=std_bold, anchor="w",
@@ -11147,8 +11313,7 @@ class ScannerApp(tk.Tk):
         std_bold = ("Segoe UI", self.base_font_size, "bold")
         small = ("Segoe UI", max(7, self.base_font_size - 1))
 
-        wrap = tk.Frame(win, bg=c["BG"])
-        wrap.pack(fill="both", expand=True, padx=10, pady=8)
+        wrap, foot, fit = self._scrollable(win, padx=10, pady=8)
         tk.Label(
             wrap, text=f"{underlying} — {len(etfs)} leveraged / inverse ETF(s)",
             font=std_bold, bg=c["BG"], fg=c["FG"],
@@ -11181,10 +11346,11 @@ class ScannerApp(tk.Tk):
             row.bind("<Button-1>", _open)
 
         tk.Button(
-            wrap, text="Close", command=win.destroy,
+            foot, text="Close", command=win.destroy,
             bg=c["BTN_BG"], fg=c["BTN_FG"],
-        ).pack(anchor="e", pady=(8, 0))
+        ).pack(anchor="e")
         win.bind("<Escape>", lambda _e: win.destroy())
+        fit()
 
     def _etf_popup_window(self, title, anchor_widget, event):
         """Shared Toplevel shell for the two ETF popups — themed, topmost,
@@ -11218,8 +11384,7 @@ class ScannerApp(tk.Tk):
         std = ("Segoe UI", self.base_font_size)
         std_bold = ("Segoe UI", self.base_font_size, "bold")
         small = ("Segoe UI", max(7, self.base_font_size - 1))
-        wrap = tk.Frame(win, bg=c["BG"])
-        wrap.pack(fill="both", expand=True, padx=10, pady=8)
+        wrap, foot, fit = self._scrollable(win, padx=10, pady=8)
         tk.Label(
             wrap, text=f"{stock} — held by {len(holders)} multi-holding ETF(s)",
             font=std_bold, bg=c["BG"], fg=c["FG"],
@@ -11253,9 +11418,10 @@ class ScannerApp(tk.Tk):
             for child in row.winfo_children():
                 child.bind("<Button-1>", _open)
             row.bind("<Button-1>", _open)
-        tk.Button(wrap, text="Close", command=win.destroy,
-                  bg=c["BTN_BG"], fg=c["BTN_FG"]).pack(anchor="e", pady=(8, 0))
+        tk.Button(foot, text="Close", command=win.destroy,
+                  bg=c["BTN_BG"], fg=c["BTN_FG"]).pack(anchor="e")
         win.bind("<Escape>", lambda _e: win.destroy())
+        fit()
 
     def _show_etf_constituents_popup(self, etf, prof, event=None):
         """Toplevel listing the ETF's constituents alphabetically. Each row
@@ -11266,8 +11432,7 @@ class ScannerApp(tk.Tk):
         std = ("Segoe UI", self.base_font_size)
         std_bold = ("Segoe UI", self.base_font_size, "bold")
         small = ("Segoe UI", max(7, self.base_font_size - 1))
-        wrap = tk.Frame(win, bg=c["BG"])
-        wrap.pack(fill="both", expand=True, padx=10, pady=8)
+        wrap, foot, fit = self._scrollable(win, padx=10, pady=8)
         holdings = sorted(prof.get("holdings") or [],
                           key=lambda h: h.get("ticker", ""))
         count = prof.get("count") or len(holdings)
@@ -11307,9 +11472,10 @@ class ScannerApp(tk.Tk):
             for child in row.winfo_children():
                 child.bind("<Button-1>", _open)
             row.bind("<Button-1>", _open)
-        tk.Button(wrap, text="Close", command=win.destroy,
-                  bg=c["BTN_BG"], fg=c["BTN_FG"]).pack(anchor="e", pady=(8, 0))
+        tk.Button(foot, text="Close", command=win.destroy,
+                  bg=c["BTN_BG"], fg=c["BTN_FG"]).pack(anchor="e")
         win.bind("<Escape>", lambda _e: win.destroy())
+        fit()
 
     def on_double_click(self, event):
         """Open the URL of the row the user double-clicked.
@@ -11704,14 +11870,9 @@ class ScannerApp(tk.Tk):
             hf = data.get("historical_forms")
             if isinstance(hf, str) and hf.strip():
                 hf_clean = hf.strip()
-                # One-shot migration: the pre-YoY-enrichment default
-                # didn't include 10-K/10-Q in the EDGAR forms search,
-                # so existing settings that match it exactly need to
-                # bump forward to the new default to enable YoY rows.
+                # An untouched older default moves to the current one.
                 # Custom user forms strings are left alone.
-                _LEGACY_HISTORICAL_FORMS = ("8-K,6-K,424B2,424B3,424B5,"
-                                              "S-1,S-3,4,SC 13D,SC 13G,NT 10-K,NT 10-Q")
-                if hf_clean == _LEGACY_HISTORICAL_FORMS:
+                if hf_clean in _OLD_DEFAULT_HISTORICAL_FORMS:
                     hf_clean = DEFAULT_HISTORICAL_FORMS
                 self._pending_historical_forms = hf_clean
             hmt = data.get("historical_polygon_max_tickers")

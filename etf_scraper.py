@@ -863,6 +863,9 @@ _HOLDINGS_PACE_SEC = 0.35
 # etf_holdings.json. A site-wide outage produces one per fund; the file only
 # needs enough to diagnose it.
 _HOLDINGS_MAX_STORED_ERRORS = 25
+# First word of errors[0] when not one fund could be fetched. The refresh
+# dialog keys off it to keep the old refresh date.
+HOLDINGS_TOTAL_FAILURE = "TOTAL FAILURE"
 
 
 class HoldingsFetchError(Exception):
@@ -1239,7 +1242,7 @@ def scrape_etf_holdings(
              f"!! 0/{n} fetched — the holdings source failed for EVERY ETF. "
              f"stockanalysis.com has probably changed its route again; the "
              f"stored map is UNCHANGED (still showing its previous refresh).")
-        errors.insert(0, f"TOTAL FAILURE: 0/{n} ETFs fetched from "
+        errors.insert(0, f"{HOLDINGS_TOTAL_FAILURE}: 0/{n} ETFs fetched from "
                          f"{STOCKANALYSIS_HOLDINGS_API}")
     if len(errors) > _HOLDINGS_MAX_STORED_ERRORS:
         # Don't write 130 near-identical strings into etf_holdings.json.
