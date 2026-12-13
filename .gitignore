@@ -3,8 +3,6 @@
 # Virtual environments
 .venv/
 venv/
-venv_rollback/
-venv_titan/
 
 # Python build artifacts
 __pycache__/
@@ -22,23 +20,6 @@ sec_tickers.json.*.tmp
 *.parquet
 # Backup artifacts written next to the ETF JSON maps on every refresh
 *.bak
-
-# Internal development docs & legacy code (kept locally, not published)
-AUDIT_*.md
-HARDENING_*.md
-CHANGELOG*.md
-README_OLD.md
-readme2.md
-old/
-
-# Local / alternate build specs + icons not shipped in this repo (kept locally).
-# MS_ZACKS.spec is the maintainer's private working build; the public build
-# spec is TNS.spec (produces TNS.exe).
-MS_ZACKS.spec
-Scanner_Universal.spec
-Universal_SG.spec
-icon2.ico
-titan.ico
 
 # Editor / OS noise
 .vscode/
