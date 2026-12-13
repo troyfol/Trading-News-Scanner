@@ -940,23 +940,66 @@ def _extract_holdings_node(doc):
     """Pull the holdings payload out of a decoded ``__data.json`` document.
 
     Returns the first ``type == "data"`` node that unflattens to a dict
-    carrying a ``holdings`` key, or ``None`` when there is none -- which is
-    what a plain stock page (AAPL) or an unknown symbol returns."""
+    carrying holdings, or ``None`` when the site says there is no such ETF
+    page (a plain stock like AAPL, or an unknown symbol).
+
+    An ETF page whose holdings can't be FOUND raises HoldingsFetchError: that
+    is a layout change. Treating it as "not an ETF" is why the December 2026
+    change failed on every fund without a word about the reason."""
     if not isinstance(doc, dict):
         return None
+    etf_page = False
     for node in doc.get("nodes") or []:
         if not (isinstance(node, dict) and node.get("type") == "data"):
             continue
         data = _devalue_unflatten(node.get("data"))
-        if isinstance(data, dict) and "holdings" in data:
+        if not isinstance(data, dict):
+            continue
+        if "holdings" in data:
             return data
+        if isinstance(data.get("holdingsTable"), dict):
+            return _from_table_layout(data)
+        info = data.get("info")
+        if isinstance(info, dict) and info.get("type") == "etf":
+            etf_page = True
+    if etf_page:
+        raise HoldingsFetchError("the page has no holdings where they used to "
+                                 "be (layout changed?)")
     return None
+
+
+def _from_table_layout(data):
+    """The layout used since December 2026, in the shape of the earlier one.
+
+    ``holdingsTable.data`` is ``{"columns": ["s", "n", "holdingWeight", ...],
+    "rows": [["$AAPL", "Apple Inc.", 8.1, ...], ...]}`` and the sector mix is
+    ``allocationChartData.sectors`` = ``[{"name", "y"}, ...]``."""
+    table = data["holdingsTable"].get("data")
+    cols = table.get("columns") if isinstance(table, dict) else None
+    rows = table.get("rows") if isinstance(table, dict) else None
+    if not (isinstance(cols, list) and isinstance(rows, list)
+            and {"s", "n", "holdingWeight"} <= set(
+                c for c in cols if isinstance(c, str))):
+        raise HoldingsFetchError("the holdings table has unexpected columns "
+                                 "(layout changed?)")
+    at = {k: cols.index(c) for k, c in
+          (("s", "s"), ("n", "n"), ("as", "holdingWeight"))}
+    chart = data.get("allocationChartData")
+    sectors = chart.get("sectors") if isinstance(chart, dict) else None
+    return {
+        "holdings": [{k: r[i] if i < len(r) else None for k, i in at.items()}
+                     for r in rows if isinstance(r, list)],
+        "sectors": [{"n": x.get("name"), "w": x.get("y")}
+                    for x in sectors or [] if isinstance(x, dict)],
+        "infoTable": data.get("infoTable"),
+        "count": data.get("count"), "date": data.get("date"),
+    }
 
 
 # A holding's symbol slot is not always a symbol. Swap-based funds report
 # contract artifacts there ("B.0 08.27.26"), and an ETF-of-ETFs holding is
-# prefixed "#" rather than "$" (NUGT holds "#GDX"). Accept only something
-# that can actually be a ticker.
+# prefixed "#" rather than "$" (NUGT holds "#GDX"); "=" marks a row without
+# a symbol ("=n/a"). Accept only something that can actually be a ticker.
 _HOLDING_TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,6}$")
 
 # Curated multi-holding ETF universe with known leverage multiples (bear =
@@ -1105,7 +1148,7 @@ def fetch_stockanalysis_holdings(
             continue
         nm = str(h.get("n") or "").strip()
         # "$NVDA" for a stock, "#GDX" for a held ETF -- strip either marker.
-        tk = str(h.get("s") or "").lstrip("$#").upper().strip()
+        tk = str(h.get("s") or "").lstrip("$#=").upper().strip()
         if tk and not _HOLDING_TICKER_RE.match(tk):
             # A swap contract artifact ("B.0 08.27.26") sitting in the symbol
             # slot. Treat it as symbol-less so the swap-description resolver

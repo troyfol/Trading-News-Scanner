@@ -4174,7 +4174,81 @@ def test_shared_etf_library():
     print("shared ETF library OK")
 
 
+def test_stockanalysis_table_layout():
+    """v2.6.1: the holdings moved into a columns + rows table in December
+    2026. Every fund then failed, and no reason was recorded."""
+    _hr("stockanalysis: table layout, and a reason when it changes again")
+    import json
+    import requests as rq
+    import etf_scraper as es
+
+    def flat(value):
+        """Encode like SvelteKit: one array, integers are indexes into it."""
+        out = []
+
+        def put(v):
+            i = len(out)
+            out.append(None)
+            if isinstance(v, dict):
+                out[i] = {k: put(x) for k, x in v.items()}
+            elif isinstance(v, list):
+                out[i] = [put(x) for x in v]
+            else:
+                out[i] = v
+            return i
+        put(value)
+        return out
+
+    def page(*nodes):
+        return json.dumps({"type": "data", "nodes": [
+            n if n.get("type") == "error" else {"type": "data", "data": flat(n)}
+            for n in nodes]}).encode()
+    info = {"info": {"type": "etf", "symbol": "xxx"}}
+    table = {"allocationChartData": {"sectors": [
+                 {"name": "Technology", "y": 71.2}, {"name": "Energy", "y": 5}]},
+             "infoTable": {"count": 40, "category": "Technology"},
+             "date": "Dec 11, 2026",
+             "holdingsTable": {"data": {
+                 "columns": ["s", "n", "holdingWeight", "price"],
+                 "rows": [["$NVDA", "NVIDIA", 8.1, 1.0], ["#SMH", "A fund", 2, 1],
+                          ["=n/a", "ROCKET LAB CORPORATION-SWAP-CANT-L", 22.2],
+                          ["=B.0 02.11.27", "US Treasury Bill 0%", 137.7],
+                          ["$BRK.B", "Berkshire", 1.5, 2]]}}}
+    body = {}
+
+    class _Sess(rq.Session):
+        def get(self, url, **k):
+            return _FakeResp(200, body["now"])
+
+    def fetch():
+        return es.fetch_stockanalysis_holdings(
+            _Sess(), "XXX", name_resolver=lambda n: "RKLB" if "ROCKET" in n else None)
+    body["now"] = page({"session": 1}, info, table)
+    got = fetch()
+    assert got, "the new layout was not understood"
+    assert [(h["ticker"], h["weight"]) for h in got["holdings"]] == [
+        ("NVDA", 8.1), ("SMH", 2.0), ("RKLB", 22.2), ("BRK.B", 1.5)], got["holdings"]
+    assert (got["sector_label"], got["count"], got["date"]) == (
+        "Tech", 40, "Dec 11, 2026")
+    # the earlier layout still works
+    body["now"] = page(info, {"holdings": [{"s": "$AAPL", "n": "Apple", "as": "7.0%"}],
+                              "sectors": [], "infoTable": {}, "date": ""})
+    assert fetch()["holdings"] == [{"ticker": "AAPL", "name": "Apple", "weight": 7.0}]
+    # not an ETF: quiet. An ETF page we can't read: an error with a reason.
+    body["now"] = page({"session": 1}, {"type": "error", "status": 404})
+    assert fetch() is None
+    for broken in ({"somethingNew": 1}, {"holdingsTable": {"data": {"columns": ["x"], "rows": []}}}):
+        body["now"] = page(info, broken)
+        try:
+            fetch()
+            raise AssertionError("a layout change passed as 'not an ETF'")
+        except es.HoldingsFetchError as exc:
+            assert "layout" in str(exc)
+    print("stockanalysis table layout OK")
+
+
 V260_TESTS = [
+    test_stockanalysis_table_layout,
     test_shared_etf_library,
     test_historical_lookup_shows_every_filing,
     test_total_etf_failure_keeps_the_old_date,
