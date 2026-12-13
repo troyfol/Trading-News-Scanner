@@ -56,7 +56,7 @@ from bs4 import BeautifulSoup
 import feedparser
 import concurrent.futures
 import webbrowser
-from urllib.parse import quote as url_quote, urlparse
+from urllib.parse import quote as url_quote, urljoin, urlparse
 
 # rapidfuzz is significantly faster than difflib for the CIK name
 # match. If the wheel isn't available (very old environments), fall
@@ -2325,6 +2325,8 @@ class DataFetcher:
                 for tr in news_table.find_all("tr"):
                     tds = tr.find_all("td")
                     if len(tds) < 2: continue
+                    # Ad slots sit in the table as rows reading "Loading…".
+                    if tds[1].has_attr("data-news-ad-slot"): continue
                     ts_txt = tds[0].get_text(strip=True)
                     time_part = ""
                     if "Today" in ts_txt: curr_date = today_date
@@ -2335,9 +2337,16 @@ class DataFetcher:
                     if ts_txt.endswith("M"): time_part = ts_txt.split()[-1]
                     link = tds[1].find("a")
                     headline = link.get_text(strip=True) if link else tds[1].get_text(strip=True)
+                    # Press releases link to Finviz's own copy with a
+                    # relative path ("/news/425116/..."). Unresolved, the
+                    # row had no scheme and could not be opened; for small
+                    # caps that was most of the list.
+                    href = (link.get("href") or "").strip() if link else ""
+                    if href:
+                        href = urljoin("https://finviz.com/", href)
                     items.append({
                         "date": curr_date.isoformat(), "time": time_part, "age": self.get_time_ago(curr_date, time_part),
-                        "headline": headline, "url": (link.get("href") or "") if link else "", "source": "Finviz", "is_today": (curr_date == today_date)
+                        "headline": headline, "url": href, "source": "Finviz", "is_today": (curr_date == today_date)
                     })
             # A 200 is not proof of a quote page. A bot challenge, or a
             # redesign the parser no longer understands, also answers 200

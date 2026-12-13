@@ -3501,12 +3501,22 @@ def test_finviz_page_without_data_is_an_error():
             b'<td>1.50B</td></tr></table><table id="news-table">'
             b'<tr><td>Today 09:00AM</td><td><a>No link</a></td></tr>'
             b'<tr><td>09:05AM</td><td><a href="https://x.test/">Two</a></td>'
+            b'</tr><tr><td>09:06AM</td><td data-news-ad-slot="">Loading</td>'
+            b'</tr><tr><td>09:07AM</td><td><a href="/news/1/pr">PR</a></td>'
+            b'</tr><tr><td>09:08AM</td><td><a href="javascript:x()">J</a></td>'
             b'</tr></table></html>')
     f = _offline_fetcher(lambda url: _FakeResp(200, page))
     try:
         meta, items = f.scrape_finviz("ZZZ")
         assert f.finviz_status == "OK" and meta["mcap"] == "1.50B"
-        assert [i["url"] for i in items] == ["", "https://x.test/"]
+        assert [i["headline"] for i in items] == ["No link", "Two", "PR", "J"], (
+            "an ad placeholder was listed as news")
+        assert [i["url"] for i in items][:3] == [
+            "", "https://x.test/", "https://finviz.com/news/1/pr"], (
+            "a press release's relative link was left unopenable")
+        with _offline_app() as app:
+            assert [bool(app._link_cell(i["url"])) for i in items] == [
+                False, True, True, False], "link marker / allowlist mismatch"
     finally:
         f.close()
     print("finviz page check OK")
