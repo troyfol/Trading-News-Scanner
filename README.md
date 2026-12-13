@@ -1,6 +1,6 @@
 # Morning Scanner
 
-![version](https://img.shields.io/badge/version-2.5.1-blue) ![platform](https://img.shields.io/badge/platform-Windows-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
+![version](https://img.shields.io/badge/version-2.6.0-blue) ![platform](https://img.shields.io/badge/platform-Windows-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
 
 A real-time news, SEC filing, and earnings scanner for active traders on Windows. Morning Scanner floats above your charting platform, automatically detects which ticker you're viewing, and pulls up relevant news headlines, SEC filing activity, float and short data, earnings proximity, and more — switching automatically as you change symbols.
 
@@ -12,31 +12,42 @@ A **single unified script** — [`scan_sec.py`](scan_sec.py) — supports three 
 | --- | --- | --- |
 | **TS** | TradeStation (classic desktop) | `win32gui` — parses Market Depth / Matrix child-window titles |
 | **TITAN** | TradeStation TITAN X (Electron) | UI Automation (`comtypes`) — TreeWalker + FindAll fallback |
-| **TV** | TradingView Desktop (Electron) | `win32gui` — `Chrome_WidgetWin_1`, symbol + price triangle |
+| **TV** | TradingView Desktop (Electron) | `win32gui` — `TradingView.exe`'s window title; TradingView in a browser works too, when its tab title carries the ▲/▼ price triangle |
 
-The window watcher runs on a dedicated daemon thread with a stall watchdog, so a hung platform call can't freeze the UI.
+The window watcher runs on a dedicated daemon thread with a stall watchdog, so a hung platform call can't freeze the UI. If the platform call hangs, or no ticker can be read for 5 seconds, the symbol turns **amber**: what you see is then the last ticker detected, not necessarily the one on your chart.
+
+Class shares work in all three modes. `BRK.B`, `BRK/B` and `BRK-B` are treated as the same ticker and shown as `BRK-B`.
 
 ---
 
 ## Features
 
 - **Automatic symbol detection** — reads the active ticker from your trading-platform window in real time; no manual input. Polls continuously with a short debounce.
-- **News aggregation** — combines headlines from Finviz, PRNewswire, Stocktitan, and Yahoo Finance into a single chronological feed (RSS, refreshed on a timer). Each wire has its own status dot, and a feed whose origin goes dark is automatically taken out of rotation rather than being allowed to slow the healthy ones down (see [Wire resilience](#wire-resilience)).
+- **News aggregation** — combines headlines from Finviz, PRNewswire, Stocktitan, and Yahoo Finance into a single feed, newest first. New wire headlines for the ticker on screen appear by themselves, within about a minute (Stocktitan: about five) (see [Staying current](#staying-current)). Each wire has its own status dot, and a feed whose origin goes dark is automatically taken out of rotation rather than being allowed to slow the healthy ones down (see [Wire resilience](#wire-resilience)).
 - **SEC filing awareness** — uses the modern `data.sec.gov/submissions` JSON API for all SEC lookups:
-  - **Recency indicator** — color-coded by whether the company filed anything in the last 24 h (hot), 48 h (warm), or longer (cold). Click to open EDGAR.
-  - **Shelf registration** — flags active S-3 filings. Click to view on EDGAR.
-  - **Unknown ≠ negative** — when SEC can't be reached, or no CIK resolves for the symbol, both indicators show an em-dash (`Shelf: —`, `SEC: —`) rather than asserting `Shelf: NO`. A transient SEC error is retried on the next symbol change instead of being remembered for the session.
+  - **Recency indicator** — color-coded by the date of the company's newest filing: today (`<24h`, hot), yesterday (`<48h`, warm), or older (`>48h`, cold). SEC publishes filing *dates*, so this goes by calendar day rather than clock hours. Click to open EDGAR.
+  - **Shelf registration** — flags a shelf filed in the last three years: form S-3, or form F-3 for foreign issuers. Click to view that form type on EDGAR.
+  - **Unknown ≠ negative** — when SEC can't be reached, when part of a company's filing history can't be read, or when no CIK resolves for the symbol, the indicators show an em-dash (`Shelf: —`, `SEC: —`) rather than asserting `Shelf: NO`. A transient SEC error is retried rather than remembered.
 - **CIK resolution** — maps tickers to SEC CIK numbers via the official `sec.gov/files/company_tickers.json` endpoint with fuzzy name-matching fallback; cached locally.
 - **Market cap** — always shown in the header in a large font, optionally colored by a 6-tier stepped gradient (red at the bottom through to deep green at the top). The toggle, all six tier colors, **and the five cutoffs between them** are tunable in **Settings → Market Cap** (see [Market-cap tiers](#market-cap-tiers)).
 - **Float & short data** — shares float (toggleable via the **Float** checkbox, optionally colored by a low-float cutoff) and short-float percentage from Finviz. The cutoff, the low/high colors, and the coloration on/off toggle are tunable in **Settings → Float**.
 - **Earnings row** — earnings date, EPS surprise, sales surprise, and EPS / revenue YoY on a dedicated togglable row, color-coded by proximity, with a future-date suppression safeguard.
 - **Earnings chart** — double-click any earnings label to open a per-quarter chart (YoY % and Surprise % bars on outlier-robust axes, click-to-highlight a quarter, live color editor). The chart shows a configurable history window — 5 years by default — and can draw that window at a **fixed** width so bars stay the same size on every ticker (see [Earnings chart history window](#earnings-chart-history-window)). Reads an optional earnings-history parquet you supply (see [Optional earnings data](#optional-earnings-data)).
-- **Historical Lookup** — surfaces news and SEC EDGAR filings around any date for the active symbol, with async one-line summaries for filing rows. It draws on three sources: your cached wires (all live feeds, ~7 days back), SEC EDGAR full-text search (years), and optionally Polygon (see [API keys](#api-keys--privacy)). Note that RSS wires are *current-news* formats with no archive — a Stocktitan pull spans roughly 4 hours — so for dates older than the wire cache's 7-day window, EDGAR and Polygon are what reach back.
+- **Historical Lookup** — surfaces news and SEC EDGAR filings around any date for the active symbol, with async one-line summaries for filing rows. It draws on three sources: your cached wires (the last 7 days), SEC EDGAR full-text search (years), and optionally Polygon (see [API keys](#api-keys--privacy)). Every filing gets its own row, and insider (Form 4) and ownership (13D / 13G) rows name the person or holder. Note that RSS wires are *current-news* formats with no archive, so the wire cache holds what the scanner collected **while it was running**; for anything else, EDGAR and Polygon are what reach back.
 - **ETF coverage** — two indicators driven by JSON maps you can refresh from Settings:
-  - **Single-stock ETF** — flags any active symbol covered by a leveraged / inverse single-stock ETF (and, when the symbol *is* one, what it tracks).
+  - **Single-stock ETF** — flags any active symbol covered by a leveraged / inverse single-stock ETF (and, when the symbol *is* one, what it tracks). The map covers five issuers: Direxion, GraniteShares, T-Rex, Tradr, and Defiance.
   - **Multi-holding ETFs** — a second **Held: N** indicator counts the sector / index / thematic / leveraged-index ETFs that hold the active stock as a top holding (click for the list). When the active symbol *is* one of those ETFs, the indicator turns blue with a high-confidence sector/strategy + leverage label (e.g. `ETF: Tech`, `ETF: 3X`), and hovering lists its current constituents. Holdings are sourced from [stockanalysis.com](https://stockanalysis.com); swap-based leveraged/inverse funds have their constituents recovered from the swap descriptions (via SEC name→ticker matching), falling back to a leverage-only badge when they can't be resolved.
 - **Link indicator** — a small **↗** in a narrow gutter on the left marks every row that double-click will actually open, in both the news list and Historical Lookup. Rows without one (the historical banner, error notices, a scraped item whose link was missing) are text-only, so you never double-click into nothing. The marker mirrors the URL allowlist exactly, so it can't promise a click the app would then refuse.
 - **Quality-of-life** — keyword highlighting, time filters (Today / 48 h / All), live per-source status dots, clickable headlines, dark / light theme, adjustable font size, always-on-top, and persistent settings. Window position is restored on launch and re-centred automatically if the monitor it was saved on is no longer attached. The running version is shown in the window title.
+
+## Staying current
+
+You can leave the scanner on one ticker and trust what it shows:
+
+- **Wires** are downloaded continuously, and a new headline for the ticker on screen is added to the list without a click. Your scroll position and selected row stay where they are, and the Age column keeps counting.
+- **Finviz and SEC** are re-checked for that ticker every 5 minutes. Change it in **Settings → Finviz → Re-check ticker every (min)**; `0` turns it off. It pauses while Historical Lookup is open.
+- **↻** asks every source again right away, bypassing the app's own short-lived caches.
+- **A failed re-check never blanks good data.** The last good values stay up and "Last Refreshed" names the source that didn't answer. If neither answered, it reads "Refresh FAILED" instead of showing a new time.
 
 ## Wire resilience
 
@@ -46,7 +57,7 @@ News origins fail in a way that's easy to miss: they accept the connection and t
 - **`429` is treated as an instruction, not a failure.** A rate-limited origin trips the breaker on the *first* response and is left alone for exactly the `Retry-After` it asked for. Retrying through a 429 only restarts the limiter's window.
 - **Per-feed poll floors.** Origins rate-limit at very different rates, so each feed carries its own minimum interval. Stocktitan is polled every 5 minutes rather than every 60 seconds; its pulls are ~100 items deep, so nothing is missed.
 - **Short timeouts.** Every healthy feed answers in well under a second, so the request timeout is 6 s — a longer one only buys latency when an origin goes dark.
-- **A dot never overstates a wire.** A feed that is being skipped — because it rate-limited us, or because the breaker is open — reads red, not green and not the grey "still starting up" shade. Those two states used to disagree: a `429` opened the breaker on the first refusal, but colouring the dot red needed two *consecutive* failures, and a skipped feed can never accumulate the second one. A rate-limiting wire could therefore sit on startup-grey for an entire session while delivering nothing.
+- **A dot never overstates a wire.** Green means recent polls are succeeding; if a feed goes unread for several polls in a row, for any reason, its dot turns red until a read succeeds. A feed that is being skipped — because it rate-limited us, or because the breaker is open — also reads red, not green and not the grey "still starting up" shade. Those two states used to disagree: a `429` opened the breaker on the first refusal, but colouring the dot red needed two *consecutive* failures, and a skipped feed can never accumulate the second one. A rate-limiting wire could therefore sit on startup-grey for an entire session while delivering nothing.
 
 Net effect: one dead source costs you one red dot, not slower news everywhere.
 
@@ -85,16 +96,18 @@ Cutoffs accept the same suffixed form the data itself uses — `190M`, `2B`, `20
 This is a trading tool, so the design bias throughout is **show nothing rather than show something wrong**:
 
 - **Quarters are never mixed.** The earnings row decides which quarter it is showing by whether the local parquet row and the live Finviz date describe the *same reporting event*, not by assuming consecutive quarters are far apart. A quarter the parquet hasn't ingested yet shows its own date and surprises with YoY left blank (then backfilled asynchronously) — it never borrows the previous quarter's YoY, period, or surprise.
+- **A quarter's growth is only ever that quarter's.** SEC filings tag three-month, year-to-date, and full-year figures with the same end date. When YoY is filled from SEC data, only a span of one fiscal quarter that belongs to the quarter on display is used. A 10-K usually has no quarterly figure, so those quarters are filled from Finviz, marked `(f)`, or left blank.
 - **Rows that can't be true are discarded.** A parquet row whose fiscal period ends *after* the date it was reported is dropped rather than displayed, and genuine duplicates are resolved by report-lag plausibility and source preference rather than by file order.
 - **The chart shows the ticker in its title.** The earnings pop-out snapshots its symbol, CIK, and metadata when you open it, so changing charts mid-load can never merge another company's figures into it; a load whose symbol went stale is discarded.
 - **A bad data file degrades, it doesn't break.** The optional earnings parquet is validated and type-normalized once when loaded; a renamed column or a drifted dtype leaves the earnings row blank instead of silently stopping the news list from updating.
 - **Non-finite values never render.** `nan` / `inf` reaching a percentage or market-cap cell is treated as no-data rather than formatted as a magnitude.
-- **A refresh that fetched nothing says so.** A data refresh reports per-source failures rather than swallowing them, and one in which *every* item failed is called out explicitly instead of stamping a fresh timestamp on untouched data. A stale map that looks freshly updated is worse than one that admits it is stale.
+- **One source failing doesn't take the other down.** Finviz and SEC answers are handled separately, so a Finviz hiccup never hides a shelf registration.
+- **A refresh that fetched nothing says so.** An ETF data refresh reports per-source failures rather than swallowing them, and one in which *every* item failed is called out explicitly and keeps the previous refresh date instead of stamping a fresh one on untouched data. A stale map that looks freshly updated is worse than one that admits it is stale.
 
 ## Requirements
 
 - **Windows only** — all editions use Windows APIs for symbol detection.
-- **Python 3.10+** — built and validated on **3.10.11**; `requirements.txt` pins the exact build environment.
+- **Python 3.10+** — the released exe is built on **3.11.13**; `requirements.txt` pins the exact package versions it is built with.
 
 ```bash
 pip install -r requirements.txt
@@ -110,7 +123,7 @@ venv\Scripts\python.exe _smoketest.py    # exit 0 = all green
 
 ## Usage
 
-1. Open your trading platform with a chart or Market Depth / quote window visible.
+1. Open your trading platform. **TS** mode reads the ticker from a **Market Depth** or **Matrix** window, so one of those must be open (a chart on its own isn't enough). **TITAN** and **TV** read it from the chart itself.
 2. Run the scanner:
 
    ```bash
@@ -124,18 +137,20 @@ venv\Scripts\python.exe _smoketest.py    # exit 0 = all green
 
 | Control | Action |
 | --- | --- |
-| **48h** / **All** checkboxes | Widen the news window to the last 48 hours / show all cached headlines |
+| **48h** / **All** checkboxes | Widen the news window from today to today + yesterday / show all headlines |
 | **Float** checkbox | Show the shares-float value in the header (market cap is always shown) |
 | **Rel Vol** checkbox | Show relative volume in the metadata bar |
 | **Earnings** checkbox | Show the earnings row (date, EPS / sales surprise, YoY) |
-| **Highlight** field | Comma-separated keywords to highlight in the news table |
+| **New** / **Old** fields | Comma-separated keywords to highlight in the news table, in green / red |
+| **↻** button | Ask every source again now |
+| **⚙** button | Settings |
 | **+** / **−** buttons | Increase / decrease font size |
 | Theme button | Toggle dark / light |
 | Double-click headline | Open the article in your browser (rows marked **↗** are clickable) |
 | Double-click an earnings label | Open the per-quarter earnings chart |
 | Click company name | Open the Finviz quote page |
 | Click **SEC:** / **Shelf:** labels | Open EDGAR recent filings / S-3 filings |
-| Click **ETF:** label | Single-stock ETF → Finviz for the underlying; multi-holding ETF → constituents popup |
+| Click **ETF:** label | Stock with tracking ETFs → list of them; single-stock ETF → Finviz for the underlying; multi-holding ETF → constituents popup |
 | Hover **ETF:** label (when symbol is an ETF) | Tooltip of the ETF's current constituents |
 | Click **Held: N** label | List of multi-holding ETFs that hold the active stock |
 
@@ -157,14 +172,14 @@ pip install pyinstaller
 pyinstaller TNS.spec
 ```
 
-This bundles Tcl/Tk, the `single_stock_etfs.json` + `etf_holdings.json` seeds, and the keyring/pyarrow/matplotlib backends. TITAN (UIA) mode additionally requires `comtypes` to be installed in the build environment and listed in the spec's `hiddenimports`.
+This bundles Tcl/Tk, the `single_stock_etfs.json` + `etf_holdings.json` seeds, and the keyring/pyarrow/matplotlib backends. TITAN (UIA) mode additionally requires `comtypes` to be installed in the build environment, and the app to have been run once there in TITAN mode so the generated wrappers exist; the spec bundles them and warns if they are missing.
 
 ## Data sources
 
 | Source | Provides |
 | --- | --- |
 | [Finviz](https://finviz.com) | Company name, float, short interest, market cap, relative volume, earnings date, EPS / sales surprise, catalyst text |
-| [SEC EDGAR](https://data.sec.gov) | CIK mapping, filing recency, S-3 shelf registration, XBRL company-facts (via the `submissions` / `companyfacts` JSON APIs) |
+| [SEC EDGAR](https://data.sec.gov) | CIK mapping, filing recency, S-3 / F-3 shelf registration, XBRL company-facts (via the `submissions` / `companyfacts` JSON APIs) |
 | [PRNewswire](https://www.prnewswire.com) · [Stocktitan](https://www.stocktitan.net) · [Yahoo Finance](https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC&region=US&lang=en-US) | Press-release and market-news headlines (RSS) |
 | [Polygon](https://polygon.io) | Optional historical news for the Historical Lookup |
 | [stockanalysis.com](https://stockanalysis.com) | Multi-holding ETF holdings, sector mix, and category for the ETF indicators (refreshed from Settings) |
@@ -174,7 +189,7 @@ This bundles Tcl/Tk, the `single_stock_etfs.json` + `etf_holdings.json` seeds, a
 ## Limitations
 
 - **Windows only** — requires `pywin32` (TS / TV) or `comtypes` + UI Automation (TITAN).
-- **Web-scraping fragility** — Finviz data is extracted from HTML; site redesigns can break extraction. The status dots show `ERR` when a source fails.
+- **Web-scraping fragility** — Finviz data is extracted from HTML; site redesigns can break extraction. A source's status dot turns red when it fails, including when Finviz answers with a page that has no quote data on it.
 - **Rate limiting** — outbound requests are throttled (Finviz and SEC have fair-access limits). Rapid symbol switching may briefly delay data.
 - **Not a price feed** — this is a news / filing / earnings scanner, not a real-time quote source.
 

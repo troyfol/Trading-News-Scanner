@@ -1,8 +1,8 @@
 # MorningScanner runtime dependencies.
 #
 # These pins are the ACTUAL contents of the environment the shipped
-# TNS.exe is built from (Python 3.10.11, local `venv/`), captured
-# 2026-08-11. Rebuild from an environment matching these so a rebuild
+# TNS.exe is built from (Python 3.11.13, local `venv/`), re-checked
+# against it 2026-12-13. Rebuild from an environment matching these so a rebuild
 # can't silently ship untested library versions.
 #
 # (The previous version of this file listed versions that were never in

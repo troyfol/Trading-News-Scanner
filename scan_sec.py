@@ -6,7 +6,7 @@
 # running build can be identified without checking file dates, and baked into
 # the exe's file-version resource via TNS.spec / version_info.txt. Keep it in
 # step with the git tag (vX.Y.Z).
-__version__ = "2.5.1"
+__version__ = "2.6.0"
 
 import sys
 import os
@@ -3793,7 +3793,7 @@ class ScannerApp(tk.Tk):
         self.lbl_symbol.pack(side="left", anchor="sw")
 
         # MCap: always shown, large font (the slot Float used to hold),
-        # optionally painted with the 5-tier stepped gradient.
+        # optionally painted with the stepped tier gradient.
         self.lbl_mcap = tk.Label(self.header_top, text="", bg=self.colors["BG"], fg=self.colors["FG"])
         self.lbl_mcap.pack(side="left", padx=(15, 5), anchor="sw", pady=(0, 4))
 
