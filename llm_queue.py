@@ -95,6 +95,22 @@ def put(ticker: str, blocks: dict | None = None, also=(), note: str = "", sender
     return path
 
 
+def sent_today(ticker: str) -> str | None:
+    """When the ticker was last sent today, e.g. "9:47", or None. Read from the
+    requests themselves, so a restart or another program makes no difference."""
+    t = str(ticker or "").strip().upper().replace(".", "-").replace("/", "-")
+    today, last = f"{datetime.now():%Y%m%d}", ""
+    for folder in ("inbox", "done"):
+        try:
+            names = os.listdir(queue_dir() / folder)
+        except OSError:
+            continue
+        for n in names:
+            if n.startswith(today + "-") and n.endswith(f"_{t}.json"):
+                last = max(last, n[9:13])
+    return f"{int(last[:2])}:{last[2:]}" if len(last) == 4 and last.isdigit() else None
+
+
 def listening() -> bool:
     """Is an LLM waiting for requests, or working on one, right now?"""
     seen = _read(queue_dir() / "listener.json")

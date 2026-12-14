@@ -4253,6 +4253,7 @@ def test_llm_queue():
     setup window says; the button reports how it went and nothing pops up."""
     _hr("LLM queue")
     import json
+    import re
     import llm_queue as lq
     import scan_sec as mod
     inbox = lq.queue_dir() / "inbox"
@@ -4282,6 +4283,24 @@ def test_llm_queue():
         app.current_symbol = "ZZZ"
         app.send_to_llm()
         assert app.btn_llm["text"] == "✓ ZZZ sent" and len(sent()) == 2
+
+        # At rest it remembers what was sent today: after the message, for the
+        # ticker on screen only, and for a request already dealt with.
+        app.after_cancel(app._llm_text_job)
+        app._llm_text_job = None
+        app._llm_mark()
+        assert re.fullmatch(r"✓ Sent \d{1,2}:\d\d", app.btn_llm["text"]), app.btn_llm["text"]
+        lq.finish([{"path": p} for p in inbox.glob("*_ZZZ.json")])
+        app._llm_mark()
+        assert app.btn_llm["text"].startswith("✓ Sent") and lq.sent_today("brk.b") and len(sent()) == 1
+        app.current_symbol = "NEW"
+        app._llm_mark()
+        assert app.btn_llm["text"] == "LLM Queue"
+        for p in (lq.queue_dir() / "done").glob("*_ZZZ.json"):     # yesterday's
+            p.rename(p.with_name("20200101" + p.name[8:]))
+        assert lq.sent_today("ZZZ") is None
+        app.current_symbol = "ZZZ"
+        app.send_to_llm()
         app.current_symbol = "2330.TW1"
         app.send_to_llm()
         assert "not a US ticker" in app.btn_llm["text"] and len(sent()) == 2

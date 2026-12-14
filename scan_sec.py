@@ -6,7 +6,7 @@
 # running build can be identified without checking file dates, and baked into
 # the exe's file-version resource via TNS.spec / version_info.txt. Keep it in
 # step with the git tag (vX.Y.Z).
-__version__ = "2.7.0"
+__version__ = "2.7.1"
 
 import sys
 import os
@@ -4342,6 +4342,7 @@ class ScannerApp(tk.Tk):
 
         self.watch_thread = WatchThread(initial_mode=self.watch_mode.get())
         self.after(200, self.watch_loop)
+        self.after(30_000, self._llm_mark_loop)
         self.after(1000, self.status_loop)
         # Pick up earnings_pipeline parquet refreshes without a restart.
         self.after(self._PARQUET_POLL_MS, self._poll_parquet_freshness)
@@ -4391,8 +4392,23 @@ class ScannerApp(tk.Tk):
 
         def back():
             self._llm_text_job = None
-            self.btn_llm.config(text=self._LLM_TEXT, fg=self.colors["BTN_FG"])
+            self._llm_mark()
         self._llm_text_job = self.after(ms, back)
+
+    def _llm_mark(self):
+        """What the button says at rest: whether the ticker on screen was
+        sent today, and when. Pressing it again still sends."""
+        if self._llm_text_job is not None:
+            return                  # it is still saying how the last one went
+        sym = self.current_symbol
+        at = llm_queue.sent_today(sym) if sym and sym != "—" else None
+        self.btn_llm.config(text=f"✓ Sent {at}" if at else self._LLM_TEXT,
+                            fg=self.colors["TXT_OK" if at else "BTN_FG"])
+
+    def _llm_mark_loop(self):
+        """A new day starts with no marks."""
+        self._llm_mark()
+        self.after(30_000, self._llm_mark_loop)
 
     def open_llm_setup(self):
         """What the LLM gets with each ticker."""
@@ -5418,6 +5434,7 @@ class ScannerApp(tk.Tk):
         self.btn_refresh.config(**btn_conf)
         self.btn_llm.config(**btn_conf)
         self.btn_llm_setup.config(**btn_conf)
+        self._llm_mark()
         self.btn_search_toggle.config(**btn_conf)
         self.btn_search_apply.config(**btn_conf)
         self.btn_search_clear.config(**btn_conf)
@@ -5616,6 +5633,7 @@ class ScannerApp(tk.Tk):
             # new one.
             self._chart_gen += 1
         self.current_symbol = sym
+        self._llm_mark()
         self.current_window_name = win_name
         self.current_recent_earnings = None
         # Drop the old ticker's data with its name. A repaint that lands
