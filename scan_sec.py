@@ -6,7 +6,7 @@
 # running build can be identified without checking file dates, and baked into
 # the exe's file-version resource via TNS.spec / version_info.txt. Keep it in
 # step with the git tag (vX.Y.Z).
-__version__ = "2.6.1"
+__version__ = "2.7.0"
 
 import sys
 import os
@@ -183,6 +183,7 @@ from etf_map import (EtfMap, format_mult, norm_symbol,
                      DEFAULT_WRITABLE_PATH as ETF_MAP_DEFAULT_PATH)
 from etf_holdings import EtfHoldings
 from etf_library import LibraryBusy
+import llm_queue
 
 # SEC fair-access guidance asks for a real declared sample contact in
 # the User-Agent. Read it from the MS_SEC_CONTACT env var when set;
@@ -4129,6 +4130,21 @@ class ScannerApp(tk.Tk):
         )
         self.btn_refresh.pack(side="left", padx=(5, 1))
 
+        # Sends the ticker on screen to the LLM working with Trade Scanner
+        # Client (see llm_queue.py); the small button beside it chooses what
+        # the LLM gets.
+        self.btn_llm = tk.Button(
+            self.ctrl, text=self._LLM_TEXT, command=self.send_to_llm,
+            borderwidth=0, padx=8,
+        )
+        self.btn_llm.pack(side="left", padx=(8, 0))
+        self.btn_llm_setup = tk.Button(
+            self.ctrl, text="▾", command=self.open_llm_setup,
+            borderwidth=0, padx=4,
+        )
+        self.btn_llm_setup.pack(side="left", padx=(1, 1))
+        self._llm_text_job = None
+
         self.stat_frame = tk.Frame(self.ctrl, bg=self.colors["BG"])
         self.stat_frame.pack(side="right", padx=10)
         self.indicators = {}
@@ -4341,6 +4357,169 @@ class ScannerApp(tk.Tk):
         self.colors = THEMES[self.theme_mode]
         self.apply_theme()
         self.refresh_ui()
+
+    # ── LLM queue ─────────────────────────────────────────────────────────
+
+    _LLM_TEXT = "LLM Queue"
+
+    def send_to_llm(self):
+        """Queue the ticker on screen. The button itself says how it went:
+        no dialog may get in the way during the session."""
+        sym = self.current_symbol
+        if not sym or sym == "—":
+            self._llm_says("no ticker", "TXT_BAD")
+            return
+        try:
+            llm_queue.put(sym, self.llm_blocks, self.llm_also,
+                          sender=f"Morning Scanner {__version__}")
+        except ValueError:
+            self._llm_says(f"{sym}: not a US ticker", "TXT_BAD")
+        except OSError as exc:
+            _log.warning("LLM queue: %s", exc)
+            self._llm_says("can't write the queue", "TXT_BAD")
+        else:
+            if llm_queue.listening():
+                self._llm_says(f"✓ {sym} sent", "TXT_OK")
+            else:       # it waits in the folder until an LLM looks
+                self._llm_says(f"✓ {sym} queued, no LLM listening",
+                               "TXT_BAD", 4000)
+
+    def _llm_says(self, text, color, ms=2000):
+        if self._llm_text_job is not None:
+            self.after_cancel(self._llm_text_job)
+        self.btn_llm.config(text=text, fg=self.colors[color])
+
+        def back():
+            self._llm_text_job = None
+            self.btn_llm.config(text=self._LLM_TEXT, fg=self.colors["BTN_FG"])
+        self._llm_text_job = self.after(ms, back)
+
+    def open_llm_setup(self):
+        """What the LLM gets with each ticker."""
+        c = self.colors
+        dlg = tk.Toplevel(self)
+        dlg.title("LLM Queue setup")
+        dlg.transient(self)
+        dlg.configure(bg=c["BG"])
+        dlg.resizable(False, False)
+        try:
+            dlg.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        lbl = {"bg": c["BG"], "fg": c["FG"]}
+        btn_conf = {"bg": c["BTN_BG"], "fg": c["BTN_FG"]}
+        std = ("Segoe UI", self.base_font_size)
+        bold = ("Segoe UI", self.base_font_size, "bold")
+        small = ("Segoe UI", max(7, self.base_font_size - 1))
+        body, foot, fit = self._scrollable(dlg)
+
+        tk.Label(body, text="What the LLM gets with each ticker", font=bold,
+                 **lbl).grid(row=0, column=0, columnspan=6, sticky="w")
+        tk.Label(body, text="Size is always included. More detail takes longer "
+                            "to fetch and to read.", font=small, bg=c["BG"],
+                 fg=c["CREDIT"]).grid(row=1, column=0, columnspan=6,
+                                      sticky="w", pady=(0, 6))
+        for j, level in enumerate(llm_queue.LEVELS):
+            tk.Label(body, text=level, font=small, **lbl).grid(
+                row=2, column=1 + j, padx=6)
+        levels = {}
+        for i, (key, (_lvl, name, about)) in enumerate(llm_queue.BLOCKS.items()):
+            var = levels[key] = tk.StringVar(value=self.llm_blocks[key])
+            tk.Label(body, text=name, font=std, **lbl).grid(
+                row=3 + i, column=0, sticky="w", padx=(0, 8))
+            for j, level in enumerate(llm_queue.LEVELS):
+                tk.Radiobutton(
+                    body, variable=var, value=level, bg=c["BG"], fg=c["FG"],
+                    selectcolor=c["ENTRY_BG"], activebackground=c["BG"],
+                    activeforeground=c["FG"], highlightthickness=0,
+                ).grid(row=3 + i, column=1 + j)
+            tk.Label(body, text=about, font=small, bg=c["BG"], fg=c["CREDIT"],
+                     wraplength=360, justify="left").grid(
+                row=3 + i, column=5, sticky="w", padx=(8, 0))
+
+        n = 3 + len(llm_queue.BLOCKS)
+        tk.Label(body, text="Further metrics", font=bold, **lbl).grid(
+            row=n, column=0, columnspan=6, sticky="w", pady=(12, 0))
+        groups = llm_queue.menu().get("groups")
+        about_of = {m: text for g in (groups or {}).values()
+                    if isinstance(g, dict)
+                    for m, text in (g.get("metrics") or {}).items()}
+        chosen = [a for a in self.llm_also]
+        var_names = tk.StringVar(value=", ".join(chosen))
+        tk.Entry(body, textvariable=var_names, font=std, bg=c["ENTRY_BG"],
+                 fg=c["ENTRY_FG"], insertbackground=c["ENTRY_FG"]).grid(
+            row=n + 1, column=0, columnspan=6, sticky="we")
+
+        def names():
+            return list(dict.fromkeys(
+                x for x in re.split(r"[\s,;]+", var_names.get().lower()) if x))
+        if about_of:
+            tk.Label(body, text="Type to search, double-click to add",
+                     font=small, bg=c["BG"], fg=c["CREDIT"]).grid(
+                row=n + 2, column=0, columnspan=6, sticky="w", pady=(6, 0))
+            var_find = tk.StringVar()
+            tk.Entry(body, textvariable=var_find, font=std, bg=c["ENTRY_BG"],
+                     fg=c["ENTRY_FG"], insertbackground=c["ENTRY_FG"]).grid(
+                row=n + 3, column=0, columnspan=6, sticky="we")
+            box = tk.Listbox(body, height=7, font=small, bg=c["ENTRY_BG"],
+                             fg=c["ENTRY_FG"], activestyle="none",
+                             highlightthickness=0, exportselection=False)
+            box.grid(row=n + 4, column=0, columnspan=6, sticky="we")
+            shown = []
+
+            def search(*_):
+                words = var_find.get().lower().split()
+                shown[:] = [m for m, text in about_of.items()
+                            if all(w in f"{m} {text}".lower() for w in words)]
+                box.delete(0, "end")
+                for m in shown:
+                    box.insert("end", f"{m}: {about_of[m]}"[:110])
+
+            def add(_event=None):
+                for i in box.curselection():
+                    var_names.set(", ".join(dict.fromkeys(names() + [shown[i]])))
+            var_find.trace_add("write", search)
+            box.bind("<Double-1>", add)
+            box.bind("<MouseWheel>", lambda e: (
+                box.yview_scroll(int(-e.delta / 120), "units"), "break")[1])
+            search()
+            dlg.llm_parts = {"find": var_find, "box": box, "add": add}
+        else:
+            tk.Label(body, text="The list to choose from appears here once Trade "
+                                "Scanner Client has listened to the queue.",
+                     font=small, bg=c["BG"], fg=c["CREDIT"]).grid(
+                row=n + 2, column=0, columnspan=6, sticky="w")
+
+        err = tk.Label(foot, text="", bg=c["BG"], fg=c["TXT_BAD"], font=std)
+        err.pack(side="left", anchor="w")
+
+        def save():
+            wanted = names()
+            unknown = [m for m in wanted if about_of and m not in about_of]
+            if unknown:
+                err.config(text=f"No metric named {unknown[0]}")
+                return
+            self.llm_blocks = {k: v.get() for k, v in levels.items()}
+            self.llm_also = wanted[:40]
+            self._merge_persist_settings({"llm_queue": {
+                "blocks": dict(self.llm_blocks), "also": list(self.llm_also)}})
+            dlg.destroy()
+
+        def defaults():
+            for k, v in llm_queue.default_blocks().items():
+                levels[k].set(v)
+            var_names.set("")
+        tk.Button(foot, text="Cancel", command=dlg.destroy, font=std,
+                  **btn_conf).pack(side="right", padx=(6, 0))
+        tk.Button(foot, text="Save", command=save, font=std,
+                  **btn_conf).pack(side="right")
+        tk.Button(foot, text="Defaults", command=defaults, font=std,
+                  **btn_conf).pack(side="right", padx=(0, 6))
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.llm_levels, dlg.llm_names = levels, var_names
+        dlg.llm_save, dlg.llm_error = save, err
+        fit()
+        return dlg
 
     def _work_area_height(self):
         """Usable height of the monitor the main window is on (taskbar
@@ -5237,6 +5416,8 @@ class ScannerApp(tk.Tk):
         self.btn_theme.config(**btn_conf)
         self.btn_settings.config(**btn_conf)
         self.btn_refresh.config(**btn_conf)
+        self.btn_llm.config(**btn_conf)
+        self.btn_llm_setup.config(**btn_conf)
         self.btn_search_toggle.config(**btn_conf)
         self.btn_search_apply.config(**btn_conf)
         self.btn_search_clear.config(**btn_conf)
@@ -5293,6 +5474,7 @@ class ScannerApp(tk.Tk):
         self.btn_plus.config(font=std); self.btn_minus.config(font=std); self.btn_theme.config(font=std)
         self.btn_refresh.config(font=std); self.lbl_last_refresh.config(font=std)
         self.btn_settings.config(font=std)
+        self.btn_llm.config(font=std); self.btn_llm_setup.config(font=std)
         self.btn_search_toggle.config(font=std)
         self.btn_search_apply.config(font=std); self.btn_search_clear.config(font=std)
         self.lbl_search_kw.config(font=std_bold); self.lbl_search_date.config(font=std_bold)
@@ -11606,6 +11788,10 @@ class ScannerApp(tk.Tk):
         self._pending_col_widths: dict = {}
         self._pending_finviz_min_interval: float = MIN_SCRAPE_INTERVAL
         self._pending_live_refresh_min: int = LIVE_REFRESH_MIN_DEFAULT
+        # What the LLM Queue button asks for: detail per part of the sheet,
+        # and any further metrics by name.
+        self.llm_blocks: dict = llm_queue.default_blocks()
+        self.llm_also: list = []
         # Float coloration — cutoff (shares) + the two colors. Colors
         # default to "" meaning "follow the theme's green/red", so the
         # baseline look is unchanged for users who never open Settings.
@@ -11725,6 +11911,15 @@ class ScannerApp(tk.Tk):
                     and LIVE_REFRESH_MIN_RANGE[0] <= lrm
                     <= LIVE_REFRESH_MIN_RANGE[1]):
                 self._pending_live_refresh_min = lrm
+            q = data.get("llm_queue")
+            if isinstance(q, dict):
+                asked = q.get("blocks")
+                if isinstance(asked, dict):
+                    self.llm_blocks.update({
+                        k: v for k, v in asked.items()
+                        if k in llm_queue.BLOCKS and v in llm_queue.LEVELS})
+                if isinstance(q.get("also"), list):
+                    self.llm_also = [str(a) for a in q["also"] if a][:40]
             # Float coloration: cutoff stored in raw shares; clamp to the
             # same range (in millions) the dialog enforces.
             flt = data.get("float_low_threshold")
@@ -11891,6 +12086,7 @@ class ScannerApp(tk.Tk):
                 "column_widths": col_widths,
                 "finviz_min_interval": float(self.fetcher.finviz_min_interval),
                 "live_refresh_min": int(self.live_refresh_min),
+                "llm_queue": {"blocks": dict(self.llm_blocks), "also": list(self.llm_also)},
                 "float_low_threshold": float(self.fetcher.float_low_threshold),
                 "float_low_color": str(getattr(self, "float_low_color", "") or ""),
                 "float_high_color": str(getattr(self, "float_high_color", "") or ""),

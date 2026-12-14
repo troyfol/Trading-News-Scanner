@@ -36,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 # throwaway one BEFORE anything is imported, or these tests would write into
 # the user's real library.
 os.environ["TRADE_SCANNER_ETF_DIR"] = tempfile.mkdtemp(prefix="tns_test_etf_")
+os.environ["TRADE_SCANNER_QUEUE_DIR"] = tempfile.mkdtemp(prefix="tns_test_queue_")
 sys.path.insert(0, str(HERE))
 
 # Quiet the noisy bg/RSS logging during tests — we don't need it.
@@ -4247,7 +4248,81 @@ def test_stockanalysis_table_layout():
     print("stockanalysis table layout OK")
 
 
+def test_llm_queue():
+    """v2.7.0: the LLM Queue button. One small file per ticker, with what the
+    setup window says; the button reports how it went and nothing pops up."""
+    _hr("LLM queue")
+    import json
+    import llm_queue as lq
+    import scan_sec as mod
+    inbox = lq.queue_dir() / "inbox"
+    assert str(lq.queue_dir()) == os.environ["TRADE_SCANNER_QUEUE_DIR"]
+    twin = (Path(__file__).resolve().parent.parent / "Trade_Scanner_Client"
+            / "trade_scanner_client" / "llm_queue.py")
+    if twin.exists():       # only on a machine with both projects
+        mine = Path(lq.__file__).read_bytes().replace(b"\r\n", b"\n")
+        assert mine == twin.read_bytes().replace(b"\r\n", b"\n"), (
+            "llm_queue.py differs between the two projects")
+
+    def sent():
+        return [json.loads(p.read_text("utf-8")) for p in sorted(inbox.glob("*.json"))]
+    with _offline_app({"llm_queue": {"blocks": {"insiders": "full", "base": "deep", "gone": "full"},
+                                     "also": ["beta"]}}) as app:
+        assert app.llm_blocks == {**lq.default_blocks(), "insiders": "full"}, "bad levels in the file are ignored"
+        app.current_symbol = None
+        app.send_to_llm()
+        assert not inbox.exists() and app.btn_llm["text"] == "no ticker"
+        app.current_symbol = "BRK-B"
+        app.send_to_llm()
+        (r,) = sent()
+        assert r["ticker"] == "BRK-B" and r["also"] == ["beta"] and r["blocks"]["insiders"] == "full"
+        assert r["from"] == f"Morning Scanner {mod.__version__}"
+        assert "no LLM listening" in app.btn_llm["text"]
+        lq.sign_of_life()
+        app.current_symbol = "ZZZ"
+        app.send_to_llm()
+        assert app.btn_llm["text"] == "✓ ZZZ sent" and len(sent()) == 2
+        app.current_symbol = "2330.TW1"
+        app.send_to_llm()
+        assert "not a US ticker" in app.btn_llm["text"] and len(sent()) == 2
+
+        # A folder that can't be written is said, not raised.
+        real = lq._write
+        lq._write = lambda *a: (_ for _ in ()).throw(PermissionError("no"))
+        try:
+            app.current_symbol = "ZZZ"
+            app.send_to_llm()
+            assert "can't write" in app.btn_llm["text"]
+        finally:
+            lq._write = real
+
+        # The setup window: without, then with the list of metrics.
+        dlg = app.open_llm_setup()
+        assert not hasattr(dlg, "llm_parts")
+        dlg.destroy()
+        lq.publish_menu({"price": {"about": "", "metrics": {"beta": "Beta", "rsi14": "Relative strength index"}}})
+        dlg = app.open_llm_setup()
+        dlg.llm_parts["find"].set("relative strength")
+        assert dlg.llm_parts["box"].size() == 1
+        dlg.llm_parts["box"].selection_set(0)
+        dlg.llm_parts["add"]()
+        assert dlg.llm_names.get() == "beta, rsi14"
+        dlg.llm_levels["dilution"].set("full")
+        dlg.llm_names.set("beta, rsi14, hunch")
+        dlg.llm_save()
+        assert "hunch" in dlg.llm_error["text"] and app.llm_blocks["dilution"] == "standard"
+        dlg.llm_names.set("beta, rsi14")
+        dlg.llm_save()
+        assert app.llm_blocks["dilution"] == "full" and app.llm_also == ["beta", "rsi14"]
+        kept = json.loads(mod.SETTINGS_FILE.read_text("utf-8"))["llm_queue"]
+        assert kept == {"blocks": app.llm_blocks, "also": ["beta", "rsi14"]}
+        for theme in ("toggle_theme", "toggle_theme"):
+            getattr(app, theme)()
+    print("button, setup window, saved choices, shared file OK")
+
+
 V260_TESTS = [
+    test_llm_queue,
     test_stockanalysis_table_layout,
     test_shared_etf_library,
     test_historical_lookup_shows_every_filing,

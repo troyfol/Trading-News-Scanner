@@ -1,6 +1,6 @@
 # Morning Scanner
 
-![version](https://img.shields.io/badge/version-2.6.1-blue) ![platform](https://img.shields.io/badge/platform-Windows-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
+![version](https://img.shields.io/badge/version-2.7.0-blue) ![platform](https://img.shields.io/badge/platform-Windows-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
 
 A real-time news, SEC filing, and earnings scanner for active traders on Windows. Morning Scanner floats above your charting platform, automatically detects which ticker you're viewing, and pulls up relevant news headlines, SEC filing activity, float and short data, earnings proximity, and more — switching automatically as you change symbols.
 
@@ -83,6 +83,14 @@ The ETF indicators read two JSON maps from a folder in your Windows user profile
 - A custom map path in Settings still works, but a map kept elsewhere isn't shared.
 - Set the `TRADE_SCANNER_ETF_DIR` environment variable to keep the library in another folder. Both programs honor it.
 
+## LLM queue
+
+**LLM Queue** sends the ticker on screen to an LLM that works with [Trade Scanner Client](https://github.com/troyfol/Trade_Scanner_Client). The client fetches a one-screen sheet (size and dilution, the catalyst, the move, the base) and the LLM turns it into a report.
+
+- **▾** opens the setup: how much detail of each part the LLM gets (off, brief, standard, full), and any further metrics by name. It applies to every ticker you send until you change it.
+- The button says what happened: `✓ ABCD sent`, or `queued, no LLM listening` when nobody is waiting. A queued ticker is answered as soon as the LLM looks, within 12 hours.
+- Each request is a small file in `%LOCALAPPDATA%\TradeScannerShared\llm_queue\inbox`. Nothing is sent over the network.
+
 ## Market-cap tiers
 
 The header's market-cap value is painted by which band it falls in. Six bands ship by default:
@@ -153,6 +161,8 @@ venv\Scripts\python.exe _smoketest.py    # exit 0 = all green
 | **New** / **Old** fields | Comma-separated keywords to highlight in the news table, in green / red |
 | **↻** button | Ask every source again now |
 | **⚙** button | Settings |
+| **LLM Queue** button | Send the ticker on screen to an LLM (see [LLM queue](#llm-queue)) |
+| **▾** beside it | Choose what the LLM gets |
 | **+** / **−** buttons | Increase / decrease font size |
 | Theme button | Toggle dark / light |
 | Double-click headline | Open the article in your browser (rows marked **↗** are clickable) |
