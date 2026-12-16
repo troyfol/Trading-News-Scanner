@@ -30,11 +30,11 @@ LEVELS = ("off", "brief", "standard", "full")
 # The parts of a ticker sheet, in its order: the detail each starts with, a
 # name, and what it holds.
 BLOCKS = {
-    "dilution": ("standard", "Dilution", "Risk, what can be sold now, warrants, cash, offerings, and who holds them"),
+    "dilution": ("full", "Dilution", "Risk, what can be sold now, warrants, cash, offerings, and who holds them"),
     "catalyst": ("standard", "Catalyst", "Headlines, Finviz's line on the move, and SEC filings around the session"),
     "earnings": ("standard", "Earnings", "Past quarters: surprises, growth, and the pattern in them"),
-    "move": ("standard", "The move", "The session, its volume, and the run it belongs to"),
-    "base": ("standard", "The base", "How old the highs are that it clears, width of the base, past spikes and report days"),
+    "move": ("standard", "Past moves", "Big moves of the past two years and how each turned out: the close, the days after, stock sold into it, the news"),
+    "base": ("standard", "The base", "How old the highs are that it clears, the width of the base, and the moves on past reports"),
     "insiders": ("off", "Insiders", "Insider buys and sales"),
     "financials": ("off", "Financials", "Sales, margins, debt and valuation"),
     "etfs": ("off", "Leveraged ETFs", "Single-stock ETFs on the ticker"),

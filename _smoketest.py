@@ -4326,13 +4326,13 @@ def test_llm_queue():
         dlg.llm_parts["box"].selection_set(0)
         dlg.llm_parts["add"]()
         assert dlg.llm_names.get() == "beta, rsi14"
-        dlg.llm_levels["dilution"].set("full")
+        dlg.llm_levels["move"].set("full")         # a block whose default isn't "full"
         dlg.llm_names.set("beta, rsi14, hunch")
         dlg.llm_save()
-        assert "hunch" in dlg.llm_error["text"] and app.llm_blocks["dilution"] == "standard"
+        assert "hunch" in dlg.llm_error["text"] and app.llm_blocks["move"] == "standard"
         dlg.llm_names.set("beta, rsi14")
         dlg.llm_save()
-        assert app.llm_blocks["dilution"] == "full" and app.llm_also == ["beta", "rsi14"]
+        assert app.llm_blocks["move"] == "full" and app.llm_also == ["beta", "rsi14"]
         kept = json.loads(mod.SETTINGS_FILE.read_text("utf-8"))["llm_queue"]
         assert kept == {"blocks": app.llm_blocks, "also": ["beta", "rsi14"]}
         for theme in ("toggle_theme", "toggle_theme"):

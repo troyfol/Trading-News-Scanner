@@ -1,6 +1,6 @@
 # Morning Scanner
 
-![version](https://img.shields.io/badge/version-2.7.1-blue) ![platform](https://img.shields.io/badge/platform-Windows-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
+![version](https://img.shields.io/badge/version-2.8.0-blue) ![platform](https://img.shields.io/badge/platform-Windows-lightgrey) ![license](https://img.shields.io/badge/license-MIT-green)
 
 A real-time news, SEC filing, and earnings scanner for active traders on Windows. Morning Scanner floats above your charting platform, automatically detects which ticker you're viewing, and pulls up relevant news headlines, SEC filing activity, float and short data, earnings proximity, and more — switching automatically as you change symbols.
 
@@ -85,7 +85,7 @@ The ETF indicators read two JSON maps from a folder in your Windows user profile
 
 ## LLM queue
 
-**LLM Queue** sends the ticker on screen to an LLM that works with [Trade Scanner Client](https://github.com/troyfol/Trade_Scanner_Client). The client fetches a one-screen sheet (size and dilution, the catalyst, the move, the base) and the LLM turns it into a report.
+**LLM Queue** sends the ticker on screen to an LLM that works with [Trade Scanner Client](https://github.com/troyfol/Trade_Scanner_Client). The client fetches a one-screen sheet (size and dilution, the catalyst, past big moves and how they turned out, the base) and the LLM turns it into a report.
 
 - **▾** opens the setup: how much detail of each part the LLM gets (off, brief, standard, full), and any further metrics by name. It applies to every ticker you send until you change it.
 - The button says what happened: `✓ ABCD sent`, or `queued, no LLM listening` when nobody is waiting. A queued ticker is answered as soon as the LLM looks, within 12 hours.
